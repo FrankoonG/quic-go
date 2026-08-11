@@ -73,7 +73,7 @@ func (rw *testResponseWriter) DecodeBody(t *testing.T) []byte {
 	return body
 }
 
-func newTestResponseWriter(t *testing.T) *testResponseWriter {
+func newTestResponseWriter(t *testing.T, incremental bool, expectedUrgency int8, expectedIncremental bool) *testResponseWriter {
 	var eventRecorder events.Recorder
 	buf := &bytes.Buffer{}
 	mockCtrl := gomock.NewController(t)
@@ -82,10 +82,13 @@ func newTestResponseWriter(t *testing.T) *testResponseWriter {
 	str.EXPECT().Write(gomock.Any()).DoAndReturn(buf.Write).AnyTimes()
 	str.EXPECT().SetReadDeadline(gomock.Any()).Return(nil).AnyTimes()
 	str.EXPECT().SetWriteDeadline(gomock.Any()).Return(nil).AnyTimes()
+	str.EXPECT().SetPriority(expectedUrgency, expectedIncremental)
 	rw := newResponseWriter(
 		newStream(str, nil, nil, func(io.Reader, *headersFrame) error { return nil }, &eventRecorder),
 		nil,
 		false,
+		defaultPriorityUrgency,
+		incremental,
 		slog.Default(),
 	)
 	return &testResponseWriter{
@@ -96,13 +99,14 @@ func newTestResponseWriter(t *testing.T) *testResponseWriter {
 }
 
 func TestResponseWriterInvalidStatus(t *testing.T) {
-	rw := newTestResponseWriter(t)
+	rw := newTestResponseWriter(t, true, defaultPriorityUrgency, true)
 	require.Panics(t, func() { rw.WriteHeader(99) })
 	require.Panics(t, func() { rw.WriteHeader(1000) })
+	rw.Flush()
 }
 
 func TestResponseWriterHeader(t *testing.T) {
-	rw := newTestResponseWriter(t)
+	rw := newTestResponseWriter(t, true, defaultPriorityUrgency, true)
 	rw.Header().Add("Content-Length", "42")
 	rw.WriteHeader(http.StatusTeapot) // 418
 	// repeated WriteHeader calls are ignored
@@ -124,8 +128,33 @@ func TestResponseWriterHeader(t *testing.T) {
 	require.Equal(t, []byte("foobar"), rw.DecodeBody(t))
 }
 
+func TestResponseWriterPriority(t *testing.T) {
+	for _, test := range []struct {
+		name               string
+		initialIncremental bool
+		header             string
+		wantUrgency        int8
+		wantIncremental    bool
+	}{
+		{name: "request priority", wantUrgency: defaultPriorityUrgency},
+		{name: "unaware client", initialIncremental: true, header: "u=0", wantIncremental: true},
+		{name: "aware client", header: "u=0"},
+		{name: "explicit non-incremental", initialIncremental: true, header: "u=0, i=?0"},
+		{name: "unknown parameter", initialIncremental: true, header: "foobar", wantUrgency: defaultPriorityUrgency, wantIncremental: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			rw := newTestResponseWriter(t, test.initialIncremental, test.wantUrgency, test.wantIncremental)
+			if test.header != "" {
+				rw.Header().Set("Priority", test.header)
+			}
+			rw.WriteHeader(http.StatusOK)
+			rw.Flush()
+		})
+	}
+}
+
 func TestResponseWriterDataWithoutHeader(t *testing.T) {
-	rw := newTestResponseWriter(t)
+	rw := newTestResponseWriter(t, true, defaultPriorityUrgency, true)
 	rw.Write([]byte("foobar"))
 
 	fields := rw.DecodeHeaders(t, 0)
@@ -134,7 +163,7 @@ func TestResponseWriterDataWithoutHeader(t *testing.T) {
 }
 
 func TestResponseWriterDataStatusWithoutBody(t *testing.T) {
-	rw := newTestResponseWriter(t)
+	rw := newTestResponseWriter(t, true, defaultPriorityUrgency, true)
 	rw.WriteHeader(http.StatusNotModified)
 	n, err := rw.Write([]byte("foobar"))
 	require.Zero(t, n)
@@ -146,7 +175,7 @@ func TestResponseWriterDataStatusWithoutBody(t *testing.T) {
 }
 
 func TestResponseWriterContentLength(t *testing.T) {
-	rw := newTestResponseWriter(t)
+	rw := newTestResponseWriter(t, true, defaultPriorityUrgency, true)
 	rw.Header().Set("Content-Length", "6")
 	n, err := rw.Write([]byte("foobar"))
 	require.Equal(t, 6, n)
@@ -177,7 +206,7 @@ func TestResponseWriterContentTypeSniffing(t *testing.T) {
 }
 
 func testContentTypeSniffing(t *testing.T, hdrs map[string]string, expectedContentType string) {
-	rw := newTestResponseWriter(t)
+	rw := newTestResponseWriter(t, true, defaultPriorityUrgency, true)
 	for k, v := range hdrs {
 		rw.Header().Set(k, v)
 	}
@@ -193,7 +222,7 @@ func testContentTypeSniffing(t *testing.T, hdrs map[string]string, expectedConte
 }
 
 func TestResponseWriterEarlyHints(t *testing.T) {
-	rw := newTestResponseWriter(t)
+	rw := newTestResponseWriter(t, true, defaultPriorityUrgency, true)
 	rw.Header().Add("Link", "</style.css>; rel=preload; as=style")
 	rw.Header().Add("Link", "</script.js>; rel=preload; as=script")
 	rw.WriteHeader(http.StatusEarlyHints) // status 103
@@ -226,7 +255,7 @@ func TestResponseWriterEarlyHints(t *testing.T) {
 }
 
 func TestResponseWriterTrailers(t *testing.T) {
-	rw := newTestResponseWriter(t)
+	rw := newTestResponseWriter(t, true, defaultPriorityUrgency, true)
 
 	rw.Header().Add("Trailer", "key, Content-Length") // Content-Length is not a valid trailer
 	n, err := rw.Write([]byte("foobar"))

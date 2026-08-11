@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"runtime"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/qpack"
@@ -27,7 +29,8 @@ type RawServerConn struct {
 	requestHandler http.Handler
 	maxHeaderBytes int
 
-	decoder *qpack.Decoder
+	decoder       *qpack.Decoder
+	priorityAware atomic.Bool // whether the client sent an RFC 9218 priority signal
 
 	qlogger qlogwriter.Recorder
 	logger  *slog.Logger
@@ -161,6 +164,7 @@ func (c *RawServerConn) handleRequestStream(str *stateTrackingStream) {
 		str.CancelWrite(quic.StreamErrorCode(errCode))
 		return
 	}
+	urgency, incremental := c.requestPriority(req.Header)
 
 	connState := conn.ConnectionState().TLS
 	req.TLS = &connState
@@ -191,7 +195,7 @@ func (c *RawServerConn) handleRequestStream(str *stateTrackingStream) {
 	req = req.WithContext(ctx)
 	context.AfterFunc(str.Context(), cancel)
 
-	r := newResponseWriter(hstr, conn, req.Method == http.MethodHead, c.logger)
+	r := newResponseWriter(hstr, conn, req.Method == http.MethodHead, urgency, incremental, c.logger)
 	handler := c.requestHandler
 	if handler == nil {
 		handler = http.DefaultServeMux
@@ -245,10 +249,19 @@ func (c *RawServerConn) handleRequestStream(str *stateTrackingStream) {
 	str.Close()
 }
 
+func (c *RawServerConn) requestPriority(header http.Header) (int8, bool) {
+	values, ok := header["Priority"]
+	if !ok {
+		return defaultPriorityUrgency, !c.priorityAware.Load()
+	}
+	c.priorityAware.Store(true)
+	return parsePriority(strings.Join(values, ","), defaultPriorityUrgency, false)
+}
+
 func (c *RawServerConn) rejectWithHeaderFieldsTooLarge(str *stateTrackingStream) {
 	hstr := newStream(str, &c.rawConn, nil, nil, c.qlogger)
 	defer hstr.Close()
-	r := newResponseWriter(hstr, &c.rawConn, false, c.logger)
+	r := newResponseWriter(hstr, &c.rawConn, false, defaultPriorityUrgency, true, c.logger)
 	r.WriteHeader(http.StatusRequestHeaderFieldsTooLarge)
 	r.Flush()
 }

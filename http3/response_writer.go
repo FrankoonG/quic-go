@@ -43,6 +43,9 @@ type responseWriter struct {
 	headerWritten  bool  // set once the response header has been serialized to the stream
 	isHead         bool
 	trailerWritten bool // set once the response trailers has been serialized to the stream
+	urgency        int8
+	incremental    bool
+	prioritySet    bool
 
 	hijacked bool // set on HTTPStream is called
 
@@ -63,14 +66,16 @@ var (
 	} = &responseWriter{}
 )
 
-func newResponseWriter(str *Stream, conn *rawConn, isHead bool, logger *slog.Logger) *responseWriter {
+func newResponseWriter(str *Stream, conn *rawConn, isHead bool, urgency int8, incremental bool, logger *slog.Logger) *responseWriter {
 	return &responseWriter{
-		str:    str,
-		conn:   conn,
-		header: http.Header{},
-		buf:    make([]byte, frameHeaderLen),
-		isHead: isHead,
-		logger: logger,
+		str:         str,
+		conn:        conn,
+		header:      http.Header{},
+		buf:         make([]byte, frameHeaderLen),
+		isHead:      isHead,
+		logger:      logger,
+		urgency:     urgency,
+		incremental: incremental,
 	}
 }
 
@@ -207,6 +212,14 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 }
 
 func (w *responseWriter) writeHeader(status int) error {
+	if !w.prioritySet {
+		values, hasPriority := w.header["Priority"]
+		if hasPriority {
+			w.urgency, w.incremental = parsePriority(strings.Join(values, ","), w.urgency, w.incremental)
+		}
+		w.str.SetPriority(w.urgency, w.incremental)
+		w.prioritySet = true
+	}
 	var headerFields []qlog.HeaderField // only used for qlog
 	var headers bytes.Buffer
 	enc := qpack.NewEncoder(&headers)
