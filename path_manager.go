@@ -167,6 +167,16 @@ func (pm *pathManager) PathIDForAddr(addr net.Addr) (pathID, bool) {
 	return invalidPathID, false
 }
 
+func (pm *pathManager) InvalidatePath(id pathID) {
+	for i, path := range pm.paths {
+		if path.id != id {
+			continue
+		}
+		pm.paths = slices.Delete(pm.paths, i, i+1)
+		return
+	}
+}
+
 // CommitPathSwitch retires all nonselected probing CIDs and clears the peer
 // path table after the connection has promoted the selected path CID.
 func (pm *pathManager) CommitPathSwitch(selected pathID) {

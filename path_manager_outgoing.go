@@ -33,11 +33,14 @@ type Path struct {
 	enablePath func()
 	validated  atomic.Bool
 	abandon    chan struct{}
+	probeMu    sync.Mutex
 	closeMu    sync.Mutex
 	closed     bool
 }
 
 func (p *Path) Probe(ctx context.Context) error {
+	p.probeMu.Lock()
+	defer p.probeMu.Unlock()
 	p.closeMu.Lock()
 	if p.closed {
 		p.closeMu.Unlock()
@@ -391,6 +394,9 @@ func (pm *pathManagerOutgoing) CompletePathSwitch(request *pathSwitchRequest, er
 	if err == nil {
 		pm.activePath = request.id
 		request.path.connIDAllocated = false
+	} else if errors.Is(err, ErrPathNotValidated) {
+		request.path.isValidated = false
+		request.path.pathChallenges = nil
 	}
 	pm.pathToSwitchTo = nil
 	close(request.done)

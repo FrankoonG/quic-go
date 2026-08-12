@@ -19,12 +19,13 @@ type newConnID struct {
 type connIDManager struct {
 	queue []newConnID
 
-	highestProbingID uint64
-	pathProbing      map[pathID]newConnID // initialized lazily
+	pathProbing map[pathID]newConnID // initialized lazily
 
 	handshakeComplete         bool
 	activeSequenceNumber      uint64
-	highestRetired            uint64
+	peerRetirePriorTo         uint64 // exclusive lower bound mandated by the peer
+	localRetiredThrough       uint64 // inclusive upper bound retired locally
+	hasLocalRetiredThrough    bool
 	activeConnectionID        protocol.ConnectionID
 	activeStatelessResetToken *protocol.StatelessResetToken
 
@@ -65,7 +66,7 @@ func (h *connIDManager) Add(f *wire.NewConnectionIDFrame) error {
 	if err := h.add(f); err != nil {
 		return err
 	}
-	if len(h.queue) >= protocol.MaxActiveConnectionIDs {
+	if h.liveConnectionIDCount() > protocol.MaxActiveConnectionIDs {
 		return &qerr.TransportError{ErrorCode: qerr.ConnectionIDLimitError}
 	}
 	return nil
@@ -78,15 +79,12 @@ func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 			ErrorMessage: "received NEW_CONNECTION_ID frame but zero-length connection IDs are in use",
 		}
 	}
-	// If the NEW_CONNECTION_ID frame is reordered, such that its sequence number is smaller than the currently active
-	// connection ID or if it was already retired, send the RETIRE_CONNECTION_ID frame immediately.
-	if f.SequenceNumber < max(h.activeSequenceNumber, h.highestProbingID) || f.SequenceNumber < h.highestRetired {
-		h.queueControlFrame(&wire.RetireConnectionIDFrame{
-			SequenceNumber: f.SequenceNumber,
-		})
-		return nil
+	known, err := h.validateConnectionID(f.SequenceNumber, f.ConnectionID, f.StatelessResetToken)
+	if err != nil {
+		return err
 	}
-
+	// Retire Prior To is monotonic and mandatory even when the frame carrying
+	// it is itself stale, reordered, or a duplicate.
 	if f.RetirePriorTo != 0 && h.pathProbing != nil {
 		for id, entry := range h.pathProbing {
 			if entry.SequenceNumber < f.RetirePriorTo {
@@ -100,7 +98,7 @@ func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 	}
 	// Retire elements in the queue.
 	// Doesn't retire the active connection ID.
-	if f.RetirePriorTo > h.highestRetired {
+	if f.RetirePriorTo > h.peerRetirePriorTo {
 		var newQueue []newConnID
 		for _, entry := range h.queue {
 			if entry.SequenceNumber >= f.RetirePriorTo {
@@ -110,23 +108,85 @@ func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 			}
 		}
 		h.queue = newQueue
-		h.highestRetired = f.RetirePriorTo
+		h.peerRetirePriorTo = f.RetirePriorTo
 	}
 
-	if f.SequenceNumber == h.activeSequenceNumber {
-		return nil
-	}
-
-	if err := h.addConnectionID(f.SequenceNumber, f.ConnectionID, f.StatelessResetToken); err != nil {
-		return err
+	locallyRetired := h.hasLocalRetiredThrough && f.SequenceNumber <= h.localRetiredThrough
+	peerRetired := f.SequenceNumber < h.peerRetirePriorTo
+	olderThanActive := f.SequenceNumber < h.activeSequenceNumber
+	if !known && (locallyRetired || peerRetired || olderThanActive) {
+		h.queueControlFrame(&wire.RetireConnectionIDFrame{SequenceNumber: f.SequenceNumber})
+	} else if !known {
+		if h.liveConnectionIDCount() >= protocol.MaxActiveConnectionIDs {
+			return &qerr.TransportError{ErrorCode: qerr.ConnectionIDLimitError}
+		}
+		if err := h.addConnectionID(f.SequenceNumber, f.ConnectionID, f.StatelessResetToken); err != nil {
+			return err
+		}
 	}
 
 	// Retire the active connection ID, if necessary.
 	if h.activeSequenceNumber < f.RetirePriorTo {
-		// The queue is guaranteed to have at least one element at this point.
+		if len(h.queue) == 0 {
+			return &qerr.TransportError{
+				ErrorCode:    qerr.ConnectionIDLimitError,
+				ErrorMessage: "peer retired the active connection ID without providing a usable replacement",
+			}
+		}
 		h.updateConnectionID()
 	}
 	return nil
+}
+
+func (h *connIDManager) liveConnectionIDCount() int {
+	return 1 + len(h.queue) + len(h.pathProbing)
+}
+
+// validateConnectionID recognizes retransmissions across all live CID states.
+// It also rejects reusing a live CID under another sequence number, since that
+// could make path probing reuse a CID on a different network path.
+func (h *connIDManager) validateConnectionID(seq uint64, connID protocol.ConnectionID, resetToken protocol.StatelessResetToken) (bool, error) {
+	validate := func(entry newConnID, tokenKnown, rejectCIDReuse bool) (bool, error) {
+		if entry.SequenceNumber == seq {
+			if entry.ConnectionID != connID {
+				return false, fmt.Errorf("received conflicting connection IDs for sequence number %d", seq)
+			}
+			if tokenKnown && entry.StatelessResetToken != resetToken {
+				return false, fmt.Errorf("received conflicting stateless reset tokens for sequence number %d", seq)
+			}
+			return true, nil
+		}
+		if rejectCIDReuse && entry.ConnectionID == connID {
+			return false, fmt.Errorf("received connection ID %s for conflicting sequence numbers %d and %d", connID, entry.SequenceNumber, seq)
+		}
+		return false, nil
+	}
+
+	active := newConnID{
+		SequenceNumber: h.activeSequenceNumber,
+		ConnectionID:   h.activeConnectionID,
+	}
+	tokenKnown := h.activeStatelessResetToken != nil
+	if tokenKnown {
+		active.StatelessResetToken = *h.activeStatelessResetToken
+	}
+	// The initial destination CID is not necessarily a CID that the peer
+	// issued with sequence 0, so only use it for same-sequence duplicate
+	// validation. CID reuse checks apply to NEW_CONNECTION_ID entries.
+	if known, err := validate(active, tokenKnown, tokenKnown); known || err != nil {
+		return known, err
+	}
+	for _, entry := range h.queue {
+		if known, err := validate(entry, true, true); known || err != nil {
+			return known, err
+		}
+	}
+	for _, entry := range h.pathProbing {
+		if known, err := validate(entry, true, true); known || err != nil {
+			return known, err
+		}
+	}
+	return false, nil
 }
 
 func (h *connIDManager) addConnectionID(seq uint64, connID protocol.ConnectionID, resetToken protocol.StatelessResetToken) error {
@@ -170,7 +230,6 @@ func (h *connIDManager) updateConnectionID() {
 	h.queueControlFrame(&wire.RetireConnectionIDFrame{
 		SequenceNumber: h.activeSequenceNumber,
 	})
-	h.highestRetired = max(h.highestRetired, h.activeSequenceNumber)
 	if h.activeStatelessResetToken != nil {
 		h.removeStatelessResetToken(*h.activeStatelessResetToken)
 	}
@@ -278,7 +337,6 @@ func (h *connIDManager) GetConnIDForPath(id pathID) (protocol.ConnectionID, bool
 	front := h.queue[0]
 	h.queue = h.queue[1:]
 	h.pathProbing[id] = front
-	h.highestProbingID = front.SequenceNumber
 	h.addStatelessResetToken(front.StatelessResetToken)
 	return front.ConnectionID, true
 }
@@ -294,11 +352,32 @@ func (h *connIDManager) RetireConnIDForPath(pathID pathID) {
 	if !ok {
 		return
 	}
-	h.queueControlFrame(&wire.RetireConnectionIDFrame{
-		SequenceNumber: entry.SequenceNumber,
-	})
-	h.removeStatelessResetToken(entry.StatelessResetToken)
-	delete(h.pathProbing, pathID)
+	h.retireLocallyThrough(entry.SequenceNumber)
+}
+
+func (h *connIDManager) retireLocallyThrough(sequence uint64) {
+	if h.hasLocalRetiredThrough && sequence <= h.localRetiredThrough {
+		return
+	}
+	var queue []newConnID
+	for _, entry := range h.queue {
+		if entry.SequenceNumber <= sequence {
+			h.queueControlFrame(&wire.RetireConnectionIDFrame{SequenceNumber: entry.SequenceNumber})
+			continue
+		}
+		queue = append(queue, entry)
+	}
+	h.queue = queue
+	for id, entry := range h.pathProbing {
+		if entry.SequenceNumber > sequence {
+			continue
+		}
+		h.queueControlFrame(&wire.RetireConnectionIDFrame{SequenceNumber: entry.SequenceNumber})
+		h.removeStatelessResetToken(entry.StatelessResetToken)
+		delete(h.pathProbing, id)
+	}
+	h.localRetiredThrough = sequence
+	h.hasLocalRetiredThrough = true
 }
 
 // PromoteConnIDForPath makes a path-scoped destination connection ID the
@@ -322,7 +401,6 @@ func (h *connIDManager) PromoteConnIDForPath(pathID pathID) bool {
 	h.queueControlFrame(&wire.RetireConnectionIDFrame{
 		SequenceNumber: h.activeSequenceNumber,
 	})
-	h.highestRetired = max(h.highestRetired, h.activeSequenceNumber)
 	if h.activeStatelessResetToken != nil {
 		h.removeStatelessResetToken(*h.activeStatelessResetToken)
 	}
@@ -339,6 +417,15 @@ func (h *connIDManager) PromoteConnIDForPath(pathID pathID) bool {
 		h.removeStatelessResetToken(probing.StatelessResetToken)
 		delete(h.pathProbing, id)
 	}
+	var queue []newConnID
+	for _, queued := range h.queue {
+		if queued.SequenceNumber >= entry.SequenceNumber {
+			queue = append(queue, queued)
+			continue
+		}
+		h.queueControlFrame(&wire.RetireConnectionIDFrame{SequenceNumber: queued.SequenceNumber})
+	}
+	h.queue = queue
 	h.activeSequenceNumber = entry.SequenceNumber
 	h.activeConnectionID = entry.ConnectionID
 	h.activeStatelessResetToken = &entry.StatelessResetToken
