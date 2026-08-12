@@ -332,15 +332,17 @@ func TestPathManagerOutgoingRetransmissions(t *testing.T) {
 				t.Fatal("should have received a path challenge")
 			}
 		}
-		// this time, don't receive a PATH_RESPONSE
-		cancel()
+		// The old validation token can't complete a new probe, but a response
+		// matching this probe can.
+		pm.HandlePathResponseFrame(&wire.PathResponseFrame{Data: *results[0].pc})
 		synctest.Wait()
 		select {
 		case err := <-errChan:
-			require.ErrorIs(t, err, context.Canceled)
+			require.NoError(t, err)
 		default:
-			t.Fatal("should have received a context canceled error")
+			t.Fatal("re-probe should have completed")
 		}
+		cancel()
 	})
 }
 

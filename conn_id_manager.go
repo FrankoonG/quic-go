@@ -224,9 +224,10 @@ func (h *connIDManager) shouldUpdateConnID() bool {
 	if !h.handshakeComplete {
 		return false
 	}
-	// Path-scoped IDs must remain newer than the active ID so that a later
-	// promotion preserves the manager's monotonically retired sequence model.
-	// CID rotation is optional, so defer it while any path owns a probing ID.
+	// Keep a validated path's reserved CID newer than the active CID. Automatic
+	// CID rotation is optional; rotating past a reserved CID would make a later
+	// path switch reuse an older sequence or force an otherwise-valid path to be
+	// reprobed.
 	if len(h.pathProbing) > 0 {
 		return false
 	}
@@ -314,6 +315,10 @@ func (h *connIDManager) PromoteConnIDForPath(pathID pathID) bool {
 	if !ok {
 		return false
 	}
+	if entry.SequenceNumber <= h.activeSequenceNumber {
+		h.RetireConnIDForPath(pathID)
+		return false
+	}
 	h.queueControlFrame(&wire.RetireConnectionIDFrame{
 		SequenceNumber: h.activeSequenceNumber,
 	})
@@ -323,6 +328,17 @@ func (h *connIDManager) PromoteConnIDForPath(pathID pathID) bool {
 	}
 
 	delete(h.pathProbing, pathID)
+	// A higher-sequence path can be selected before older concurrent probes.
+	// Those older CIDs can no longer be promoted without moving the active
+	// sequence backwards, so retire them and require those paths to re-probe.
+	for id, probing := range h.pathProbing {
+		if probing.SequenceNumber >= entry.SequenceNumber {
+			continue
+		}
+		h.queueControlFrame(&wire.RetireConnectionIDFrame{SequenceNumber: probing.SequenceNumber})
+		h.removeStatelessResetToken(probing.StatelessResetToken)
+		delete(h.pathProbing, id)
+	}
 	h.activeSequenceNumber = entry.SequenceNumber
 	h.activeConnectionID = entry.ConnectionID
 	h.activeStatelessResetToken = &entry.StatelessResetToken

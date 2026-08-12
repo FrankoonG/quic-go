@@ -450,6 +450,43 @@ func TestConnIDManagerRejectsPromotionAfterPeerRetiresPathID(t *testing.T) {
 	}, frames)
 }
 
+func TestConnIDManagerPromotingNewerPathRetiresOlderConcurrentProbe(t *testing.T) {
+	initial := protocol.ParseConnectionID([]byte{1, 2, 3, 4})
+	firstPathToken := protocol.StatelessResetToken{1}
+	secondPathToken := protocol.StatelessResetToken{2}
+	var removed []protocol.StatelessResetToken
+	var frames []wire.Frame
+	m := newConnIDManager(
+		initial,
+		func(protocol.StatelessResetToken) {},
+		func(token protocol.StatelessResetToken) { removed = append(removed, token) },
+		func(frame wire.Frame) { frames = append(frames, frame) },
+	)
+	require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+		SequenceNumber: 1, ConnectionID: protocol.ParseConnectionID([]byte{4, 3, 2, 1}),
+		StatelessResetToken: firstPathToken,
+	}))
+	require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+		SequenceNumber: 2, ConnectionID: protocol.ParseConnectionID([]byte{5, 4, 3, 2}),
+		StatelessResetToken: secondPathToken,
+	}))
+	_, ok := m.GetConnIDForPath(7)
+	require.True(t, ok)
+	newerCID, ok := m.GetConnIDForPath(8)
+	require.True(t, ok)
+	require.True(t, m.PromoteConnIDForPath(8))
+	require.Equal(t, newerCID, m.activeConnectionID)
+	require.EqualValues(t, 2, m.activeSequenceNumber)
+	require.Empty(t, m.pathProbing)
+	require.Equal(t, []wire.Frame{
+		&wire.RetireConnectionIDFrame{SequenceNumber: 0},
+		&wire.RetireConnectionIDFrame{SequenceNumber: 1},
+	}, frames)
+	require.Equal(t, []protocol.StatelessResetToken{firstPathToken}, removed)
+	require.False(t, m.PromoteConnIDForPath(7))
+	require.Equal(t, newerCID, m.activeConnectionID)
+}
+
 func TestConnIDManagerPromotesZeroLengthConnectionIDPath(t *testing.T) {
 	m := newConnIDManager(
 		protocol.ConnectionID{},
