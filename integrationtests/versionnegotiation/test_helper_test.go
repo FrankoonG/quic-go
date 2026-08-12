@@ -7,9 +7,9 @@ import (
 	"flag"
 	"os"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/integrationtests/tools"
-	"github.com/quic-go/quic-go/qlogwriter"
+	"github.com/FrankoonG/quic-go"
+	"github.com/FrankoonG/quic-go/integrationtests/tools"
+	"github.com/FrankoonG/quic-go/qlogwriter"
 )
 
 var (

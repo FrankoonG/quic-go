@@ -3,10 +3,10 @@ package quic
 import (
 	"fmt"
 
-	"github.com/quic-go/quic-go/internal/ackhandler"
+	"github.com/FrankoonG/quic-go/internal/ackhandler"
 
-	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/internal/wire"
+	"github.com/FrankoonG/quic-go/internal/protocol"
+	"github.com/FrankoonG/quic-go/internal/wire"
 )
 
 type framesToRetransmit struct {

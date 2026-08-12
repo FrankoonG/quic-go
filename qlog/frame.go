@@ -3,8 +3,8 @@ package qlog
 import (
 	"encoding/hex"
 
-	"github.com/quic-go/quic-go/internal/wire"
-	"github.com/quic-go/quic-go/qlogwriter/jsontext"
+	"github.com/FrankoonG/quic-go/internal/wire"
+	"github.com/FrankoonG/quic-go/qlogwriter/jsontext"
 )
 
 type Frame struct {

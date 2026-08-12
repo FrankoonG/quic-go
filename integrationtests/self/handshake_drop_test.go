@@ -16,12 +16,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/internal/synctest"
-	"github.com/quic-go/quic-go/qlog"
-	"github.com/quic-go/quic-go/testutils/events"
-	"github.com/quic-go/quic-go/testutils/simnet"
+	"github.com/FrankoonG/quic-go"
+	"github.com/FrankoonG/quic-go/internal/protocol"
+	"github.com/FrankoonG/quic-go/internal/synctest"
+	"github.com/FrankoonG/quic-go/qlog"
+	"github.com/FrankoonG/quic-go/testutils/events"
+	"github.com/FrankoonG/quic-go/testutils/simnet"
 
 	"github.com/stretchr/testify/require"
 )

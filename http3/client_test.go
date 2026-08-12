@@ -12,11 +12,11 @@ import (
 	"time"
 
 	"github.com/quic-go/qpack"
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3/qlog"
-	"github.com/quic-go/quic-go/qlogwriter"
-	"github.com/quic-go/quic-go/quicvarint"
-	"github.com/quic-go/quic-go/testutils/events"
+	"github.com/FrankoonG/quic-go"
+	"github.com/FrankoonG/quic-go/http3/qlog"
+	"github.com/FrankoonG/quic-go/qlogwriter"
+	"github.com/FrankoonG/quic-go/quicvarint"
+	"github.com/FrankoonG/quic-go/testutils/events"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"

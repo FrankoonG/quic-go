@@ -17,9 +17,9 @@ import (
 	"golang.org/x/net/idna"
 
 	"github.com/quic-go/qpack"
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3/qlog"
-	"github.com/quic-go/quic-go/qlogwriter"
+	"github.com/FrankoonG/quic-go"
+	"github.com/FrankoonG/quic-go/http3/qlog"
+	"github.com/FrankoonG/quic-go/qlogwriter"
 )
 
 const bodyCopyBufferSize = 8 * 1024

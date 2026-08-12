@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/internal/qerr"
-	"github.com/quic-go/quic-go/quicvarint"
+	"github.com/FrankoonG/quic-go/internal/protocol"
+	"github.com/FrankoonG/quic-go/internal/qerr"
+	"github.com/FrankoonG/quic-go/quicvarint"
 )
 
 var errUnknownFrameType = errors.New("unknown frame type")

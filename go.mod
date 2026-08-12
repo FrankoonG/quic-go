@@ -1,4 +1,4 @@
-module github.com/quic-go/quic-go
+module github.com/FrankoonG/quic-go
 
 go 1.24
 

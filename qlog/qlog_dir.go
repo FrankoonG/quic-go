@@ -9,8 +9,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/quic-go/quic-go/internal/utils"
-	"github.com/quic-go/quic-go/qlogwriter"
+	"github.com/FrankoonG/quic-go/internal/utils"
+	"github.com/FrankoonG/quic-go/qlogwriter"
 )
 
 // EventSchema is the qlog event schema for QUIC

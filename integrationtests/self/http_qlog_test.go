@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
-	h3qlog "github.com/quic-go/quic-go/http3/qlog"
-	"github.com/quic-go/quic-go/qlogwriter"
+	"github.com/FrankoonG/quic-go"
+	"github.com/FrankoonG/quic-go/http3"
+	h3qlog "github.com/FrankoonG/quic-go/http3/qlog"
+	"github.com/FrankoonG/quic-go/qlogwriter"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

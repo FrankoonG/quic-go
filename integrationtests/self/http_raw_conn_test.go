@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
-	"github.com/quic-go/quic-go/internal/synctest"
-	"github.com/quic-go/quic-go/quicvarint"
+	"github.com/FrankoonG/quic-go"
+	"github.com/FrankoonG/quic-go/http3"
+	"github.com/FrankoonG/quic-go/internal/synctest"
+	"github.com/FrankoonG/quic-go/quicvarint"
 
 	"github.com/stretchr/testify/require"
 )

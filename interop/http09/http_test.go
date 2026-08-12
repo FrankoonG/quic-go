@@ -9,8 +9,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/internal/testdata"
+	"github.com/FrankoonG/quic-go"
+	"github.com/FrankoonG/quic-go/internal/testdata"
 
 	"github.com/stretchr/testify/require"
 )

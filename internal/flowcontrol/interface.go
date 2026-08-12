@@ -1,8 +1,8 @@
 package flowcontrol
 
 import (
-	"github.com/quic-go/quic-go/internal/monotime"
-	"github.com/quic-go/quic-go/internal/protocol"
+	"github.com/FrankoonG/quic-go/internal/monotime"
+	"github.com/FrankoonG/quic-go/internal/protocol"
 )
 
 type flowController interface {

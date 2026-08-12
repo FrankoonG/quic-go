@@ -7,7 +7,7 @@ import (
 	"net"
 	"time"
 
-	"github.com/quic-go/quic-go/internal/protocol"
+	"github.com/FrankoonG/quic-go/internal/protocol"
 )
 
 const (

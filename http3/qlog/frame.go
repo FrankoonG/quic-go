@@ -1,8 +1,8 @@
 package qlog
 
 import (
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/qlogwriter/jsontext"
+	"github.com/FrankoonG/quic-go"
+	"github.com/FrankoonG/quic-go/qlogwriter/jsontext"
 )
 
 // Frame represents an HTTP/3 frame.
