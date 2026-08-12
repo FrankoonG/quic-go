@@ -2,6 +2,7 @@ package quic
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/FrankoonG/quic-go/internal/utils"
@@ -15,16 +16,18 @@ const (
 )
 
 type datagramQueue struct {
-	sendMx    sync.Mutex
-	sendQueue ringbuffer.RingBuffer[*wire.DatagramFrame]
-	sent      chan struct{} // used to notify Add that a datagram was dequeued
+	sendMx     sync.Mutex
+	sendQueue  ringbuffer.RingBuffer[*wire.DatagramFrame]
+	sent       chan struct{} // used to notify Add that a datagram was dequeued
+	sendClosed bool
 
 	rcvMx    sync.Mutex
 	rcvQueue [][]byte
 	rcvd     chan struct{} // used to notify Receive that a new datagram was received
 
-	closeErr error
-	closed   chan struct{}
+	closeErr  error
+	closed    chan struct{}
+	closeOnce sync.Once
 
 	hasData func()
 
@@ -48,8 +51,53 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 	h.sendMx.Lock()
 
 	for {
+		if h.sendClosed {
+			err := h.closeErr
+			h.sendMx.Unlock()
+			return err
+		}
 		if h.sendQueue.Len() < maxDatagramSendQueueLen {
 			h.sendQueue.PushBack(f)
+			h.sendMx.Unlock()
+			h.hasData()
+			return nil
+		}
+		select {
+		case <-h.sent:
+		default:
+		}
+		h.sendMx.Unlock()
+		select {
+		case <-h.closed:
+			return h.closeErr
+		case <-h.sent:
+		}
+		h.sendMx.Lock()
+	}
+}
+
+// AddBatch atomically queues a bounded run of DATAGRAM frames and wakes the
+// sender once. The all-or-nothing enqueue lets callers retain exact prefix
+// ownership without making low-rate single DATAGRAM sends wait for a batch.
+func (h *datagramQueue) AddBatch(frames []*wire.DatagramFrame) error {
+	if len(frames) == 0 {
+		return nil
+	}
+	if len(frames) > maxDatagramSendQueueLen {
+		return errors.New("QUIC DATAGRAM batch exceeds send queue capacity")
+	}
+	h.sendMx.Lock()
+
+	for {
+		if h.sendClosed {
+			err := h.closeErr
+			h.sendMx.Unlock()
+			return err
+		}
+		if h.sendQueue.Len()+len(frames) <= maxDatagramSendQueueLen {
+			for _, frame := range frames {
+				h.sendQueue.PushBack(frame)
+			}
 			h.sendMx.Unlock()
 			h.hasData()
 			return nil
@@ -87,6 +135,12 @@ func (h *datagramQueue) Pop() {
 	case h.sent <- struct{}{}:
 	default:
 	}
+}
+
+func (h *datagramQueue) HasSendData() bool {
+	h.sendMx.Lock()
+	defer h.sendMx.Unlock()
+	return !h.sendQueue.Empty()
 }
 
 // HandleDatagramFrame handles a received DATAGRAM frame.
@@ -132,6 +186,11 @@ func (h *datagramQueue) Receive(ctx context.Context) ([]byte, error) {
 }
 
 func (h *datagramQueue) CloseWithError(e error) {
-	h.closeErr = e
-	close(h.closed)
+	h.closeOnce.Do(func() {
+		h.sendMx.Lock()
+		h.closeErr = e
+		h.sendClosed = true
+		close(h.closed)
+		h.sendMx.Unlock()
+	})
 }

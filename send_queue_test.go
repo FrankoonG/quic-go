@@ -1,7 +1,10 @@
 package quic
 
 import (
+	"errors"
+	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -198,4 +201,132 @@ func TestSendQueueSendProbe(t *testing.T) {
 	addr := &net.UDPAddr{IP: net.IPv4(42, 42, 42, 42), Port: 42}
 	c.EXPECT().WriteTo([]byte("foobar"), addr)
 	q.SendProbe(getPacketWithContents([]byte("foobar")), addr)
+}
+
+type recordingBatchSendConn struct {
+	mu              sync.Mutex
+	writes          [][]byte
+	batches         [][][]byte
+	batchCompleted  int
+	batchErr        error
+	batchCalled     chan struct{}
+	batchCalledOnce sync.Once
+}
+
+func (c *recordingBatchSendConn) Write(payload []byte, _ uint16, _ protocol.ECN) error {
+	c.mu.Lock()
+	c.writes = append(c.writes, append([]byte(nil), payload...))
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *recordingBatchSendConn) WriteBatch(entries []queueEntry) (int, error) {
+	batch := make([][]byte, len(entries))
+	for i := range entries {
+		batch[i] = append([]byte(nil), entries[i].buf.Data...)
+	}
+	c.mu.Lock()
+	c.batches = append(c.batches, batch)
+	completed, err := c.batchCompleted, c.batchErr
+	c.mu.Unlock()
+	c.batchCalledOnce.Do(func() { close(c.batchCalled) })
+	if completed < 0 {
+		completed = len(entries)
+	}
+	return completed, err
+}
+
+func (*recordingBatchSendConn) WriteTo([]byte, net.Addr) error        { return nil }
+func (*recordingBatchSendConn) Close() error                          { return nil }
+func (*recordingBatchSendConn) LocalAddr() net.Addr                   { return &net.UDPAddr{} }
+func (*recordingBatchSendConn) RemoteAddr() net.Addr                  { return &net.UDPAddr{} }
+func (*recordingBatchSendConn) ChangeRemoteAddr(net.Addr, packetInfo) {}
+func (*recordingBatchSendConn) capabilities() connCapabilities        { return connCapabilities{} }
+
+func newRecordingBatchSendConn() *recordingBatchSendConn {
+	return &recordingBatchSendConn{batchCompleted: -1, batchCalled: make(chan struct{})}
+}
+
+func TestSendQueueBatchesAlreadyQueuedPackets(t *testing.T) {
+	conn := newRecordingBatchSendConn()
+	q := newSendQueue(conn)
+	q.Send(getPacketWithContents([]byte("one")), 0, protocol.ECNNon)
+	q.Send(getPacketWithContents([]byte("two")), 0, protocol.ECNNon)
+	q.Send(getPacketWithContents([]byte("three")), 0, protocol.ECNNon)
+	done := make(chan error, 1)
+	go func() { done <- q.Run() }()
+	select {
+	case <-conn.batchCalled:
+	case <-time.After(time.Second):
+		t.Fatal("batch write did not run")
+	}
+	q.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if len(conn.writes) != 0 || len(conn.batches) != 1 || len(conn.batches[0]) != 3 {
+		t.Fatalf("writes=%q batches=%q", conn.writes, conn.batches)
+	}
+}
+
+func TestSendQueueDoesNotDelaySinglePacketForBatch(t *testing.T) {
+	conn := newRecordingBatchSendConn()
+	q := newSendQueue(conn)
+	done := make(chan error, 1)
+	go func() { done <- q.Run() }()
+	q.Send(getPacketWithContents([]byte("single")), 0, protocol.ECNNon)
+	require.Eventually(t, func() bool {
+		conn.mu.Lock()
+		defer conn.mu.Unlock()
+		return len(conn.writes) == 1
+	}, time.Second, time.Millisecond)
+	q.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if len(conn.batches) != 0 || string(conn.writes[0]) != "single" {
+		t.Fatalf("writes=%q batches=%q", conn.writes, conn.batches)
+	}
+}
+
+func TestSendQueueRejectsPartialBatchWithoutError(t *testing.T) {
+	conn := newRecordingBatchSendConn()
+	conn.batchCompleted = 1
+	q := newSendQueue(conn)
+	q.Send(getPacketWithContents([]byte("one")), 0, protocol.ECNNon)
+	q.Send(getPacketWithContents([]byte("two")), 0, protocol.ECNNon)
+	done := make(chan error, 1)
+	go func() { done <- q.Run() }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, io.ErrShortWrite) {
+			t.Fatalf("Run error=%v want short write", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("partial batch did not stop send queue")
+	}
+}
+
+func TestSendQueueReturnsBatchSuffixError(t *testing.T) {
+	injected := errors.New("injected batch suffix failure")
+	conn := newRecordingBatchSendConn()
+	conn.batchCompleted = 1
+	conn.batchErr = injected
+	q := newSendQueue(conn)
+	q.Send(getPacketWithContents([]byte("one")), 0, protocol.ECNNon)
+	q.Send(getPacketWithContents([]byte("two")), 0, protocol.ECNNon)
+	done := make(chan error, 1)
+	go func() { done <- q.Run() }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, injected) {
+			t.Fatalf("Run error=%v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("batch error did not stop send queue")
+	}
 }

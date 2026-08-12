@@ -5,6 +5,7 @@ package quic
 import (
 	"encoding/binary"
 	"errors"
+	"io"
 	"log"
 	"net"
 	"net/netip"
@@ -37,6 +38,10 @@ type batchConn interface {
 	ReadBatch(ms []ipv4.Message, flags int) (int, error)
 }
 
+type writeBatchConn interface {
+	WriteBatch(ms []ipv4.Message, flags int) (int, error)
+}
+
 func inspectReadBuffer(c syscall.RawConn) (int, error) {
 	var size int
 	var serr error
@@ -66,7 +71,8 @@ func isECNDisabledUsingEnv() bool {
 
 type oobConn struct {
 	OOBCapablePacketConn
-	batchConn batchConn
+	batchConn      batchConn
+	writeBatchConn writeBatchConn
 
 	readPos uint8
 	// Packets received from the kernel, but not yet returned by ReadPacket().
@@ -134,6 +140,12 @@ func newConn(c OOBCapablePacketConn, supportsDF bool) (*oobConn, error) {
 	} else {
 		bc = ipv4.NewPacketConn(c)
 	}
+	var wbc writeBatchConn
+	if ibc, ok := c.(writeBatchConn); ok {
+		wbc = ibc
+	} else if platformSupportsWriteBatch {
+		wbc = ipv4.NewPacketConn(c)
+	}
 
 	msgs := make([]ipv4.Message, batchSize)
 	for i := range msgs {
@@ -143,6 +155,7 @@ func newConn(c OOBCapablePacketConn, supportsDF bool) (*oobConn, error) {
 	oobConn := &oobConn{
 		OOBCapablePacketConn: c,
 		batchConn:            bc,
+		writeBatchConn:       wbc,
 		messages:             msgs,
 		readPos:              batchSize,
 		cap: connCapabilities{
@@ -266,6 +279,70 @@ func (c *oobConn) WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte, gso
 	}
 	n, _, err := c.WriteMsgUDP(b, oob, addr.(*net.UDPAddr))
 	return n, err
+}
+
+func (c *oobConn) WritePacketBatch(packets []packetWrite, addr net.Addr, packetInfoOOB []byte) (int, error) {
+	if len(packets) == 0 {
+		return 0, nil
+	}
+	if c.writeBatchConn == nil {
+		for i := range packets {
+			n, err := c.WritePacket(packets[i].data, addr, packetInfoOOB, packets[i].gsoSize, packets[i].ecn)
+			if err != nil {
+				return i, err
+			}
+			if n != len(packets[i].data) {
+				return i, io.ErrShortWrite
+			}
+		}
+		return len(packets), nil
+	}
+
+	messages := make([]ipv4.Message, len(packets))
+	buffers := make([][1][]byte, len(packets))
+	for i := range packets {
+		packet := &packets[i]
+		buffers[i][0] = packet.data
+		messages[i].Buffers = buffers[i][:]
+		messages[i].Addr = addr
+		oob := make([]byte, len(packetInfoOOB), len(packetInfoOOB)+64)
+		copy(oob, packetInfoOOB)
+		if packet.gsoSize > 0 {
+			if !c.capabilities().GSO {
+				panic("GSO disabled")
+			}
+			oob = appendUDPSegmentSizeMsg(oob, packet.gsoSize)
+		}
+		if packet.ecn != protocol.ECNUnsupported {
+			if !c.capabilities().ECN {
+				panic("tried to send an ECN-marked packet although ECN is disabled")
+			}
+			if remoteUDPAddr, ok := addr.(*net.UDPAddr); ok {
+				if remoteUDPAddr.IP.To4() != nil {
+					oob = appendIPv4ECNMsg(oob, packet.ecn)
+				} else {
+					oob = appendIPv6ECNMsg(oob, packet.ecn)
+				}
+			}
+		}
+		messages[i].OOB = oob
+	}
+
+	completed := 0
+	for completed < len(messages) {
+		n, err := c.writeBatchConn.WriteBatch(messages[completed:], 0)
+		if n < 0 || n > len(messages)-completed {
+			return completed, errors.New("invalid UDP batch completion count")
+		}
+		completed += n
+		if err != nil {
+			return completed, err
+		}
+		if n == 0 {
+			return completed, io.ErrNoProgress
+		}
+	}
+	return completed, nil
 }
 
 func (c *oobConn) capabilities() connCapabilities {

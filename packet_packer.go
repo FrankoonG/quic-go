@@ -30,6 +30,10 @@ type packer interface {
 	SetToken([]byte)
 }
 
+type datagramGSOPacker interface {
+	AppendDatagramGSOPacket(*packetBuffer, protocol.ByteCount, monotime.Time, protocol.Version) (shortHeaderPacket, error)
+}
+
 type sealer interface {
 	handshake.LongHeaderSealer
 }
@@ -460,14 +464,21 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 // It should be called after the handshake is confirmed.
 func (p *packetPacker) PackAckOnlyPacket(maxSize protocol.ByteCount, now monotime.Time, v protocol.Version) (shortHeaderPacket, *packetBuffer, error) {
 	buf := getPacketBuffer()
-	packet, err := p.appendPacket(buf, true, maxSize, now, v)
+	packet, err := p.appendPacket(buf, true, maxSize, now, v, false)
 	return packet, buf, err
 }
 
 // AppendPacket packs a packet in the application data packet number space.
 // It should be called after the handshake is confirmed.
 func (p *packetPacker) AppendPacket(buf *packetBuffer, maxSize protocol.ByteCount, now monotime.Time, v protocol.Version) (shortHeaderPacket, error) {
-	return p.appendPacket(buf, false, maxSize, now, v)
+	return p.appendPacket(buf, false, maxSize, now, v, false)
+}
+
+// AppendDatagramGSOPacket pads only a DATAGRAM-bearing packet that has another
+// DATAGRAM already queued. This keeps the idle single-datagram path immediate,
+// while allowing equal-sized encrypted QUIC packets to share one UDP GSO write.
+func (p *packetPacker) AppendDatagramGSOPacket(buf *packetBuffer, maxSize protocol.ByteCount, now monotime.Time, v protocol.Version) (shortHeaderPacket, error) {
+	return p.appendPacket(buf, false, maxSize, now, v, true)
 }
 
 func (p *packetPacker) appendPacket(
@@ -476,6 +487,7 @@ func (p *packetPacker) appendPacket(
 	maxPacketSize protocol.ByteCount,
 	now monotime.Time,
 	v protocol.Version,
+	padQueuedDatagram bool,
 ) (shortHeaderPacket, error) {
 	sealer, err := p.cryptoSetup.Get1RTTSealer()
 	if err != nil {
@@ -490,7 +502,23 @@ func (p *packetPacker) appendPacket(
 	}
 	kp := sealer.KeyPhase()
 
-	return p.appendShortHeaderPacket(buf, connID, pn, pnLen, kp, pl, 0, maxPacketSize, sealer, false, v)
+	padding := protocol.ByteCount(0)
+	if padQueuedDatagram && payloadHasDatagram(pl) && p.datagramQueue != nil && p.datagramQueue.HasSendData() {
+		packetSize := p.shortHeaderPacketLength(connID, pnLen, pl) + protocol.ByteCount(sealer.Overhead())
+		if packetSize < maxPacketSize {
+			padding = maxPacketSize - packetSize
+		}
+	}
+	return p.appendShortHeaderPacket(buf, connID, pn, pnLen, kp, pl, padding, maxPacketSize, sealer, false, v)
+}
+
+func payloadHasDatagram(pl payload) bool {
+	for _, frame := range pl.frames {
+		if _, ok := frame.Frame.(*wire.DatagramFrame); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *packetPacker) maybeGetCryptoPacket(

@@ -2747,7 +2747,7 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 	ecn := c.sentPacketHandler.ECNMode(true)
 	for {
 		var dontSendMore bool
-		size, err := c.appendOneShortHeaderPacket(buf, maxSize, ecn, now)
+		size, err := c.appendOneShortHeaderPacketGSO(buf, maxSize, ecn, now)
 		if err != nil {
 			if err != errNothingToPack {
 				return err
@@ -2802,6 +2802,22 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 		ecn = nextECN
 		buf = getLargePacketBuffer()
 	}
+}
+
+func (c *Conn) appendOneShortHeaderPacketGSO(buf *packetBuffer, maxSize protocol.ByteCount, ecn protocol.ECN, now monotime.Time) (protocol.ByteCount, error) {
+	packer, ok := c.packer.(datagramGSOPacker)
+	if !ok {
+		return c.appendOneShortHeaderPacket(buf, maxSize, ecn, now)
+	}
+	startLen := buf.Len()
+	p, err := packer.AppendDatagramGSOPacket(buf, maxSize, now, c.version)
+	if err != nil {
+		return 0, err
+	}
+	size := buf.Len() - startLen
+	c.logShortHeaderPacket(p, ecn, size)
+	c.registerPackedShortHeaderPacket(p, ecn, now)
+	return size, nil
 }
 
 func (c *Conn) resetPacingDeadline() {
@@ -3188,6 +3204,39 @@ func (c *Conn) SendDatagram(p []byte) error {
 	f.Data = make([]byte, len(p))
 	copy(f.Data, p)
 	return c.datagramQueue.Add(f)
+}
+
+// SendDatagrams queues a bounded batch of messages using QUIC DATAGRAM frames.
+// The messages are copied and become visible to the send loop atomically. It
+// doesn't wait to accumulate traffic: callers explicitly define the batch.
+func (c *Conn) SendDatagrams(payloads [][]byte) error {
+	if len(payloads) == 0 {
+		return nil
+	}
+	if len(payloads) > maxDatagramSendQueueLen {
+		return errors.New("QUIC DATAGRAM batch exceeds send queue capacity")
+	}
+	if !c.supportsDatagrams() {
+		return errors.New("datagram support disabled")
+	}
+
+	probe := &wire.DatagramFrame{DataLenPresent: true}
+	// The payload size estimate is conservative.
+	// Under many circumstances we could send a few more bytes.
+	maxDataLen := min(
+		probe.MaxDataLen(c.peerParams.MaxDatagramFrameSize, c.version),
+		protocol.ByteCount(c.currentMTUEstimate.Load()),
+	)
+	frames := make([]*wire.DatagramFrame, len(payloads))
+	for i, payload := range payloads {
+		if protocol.ByteCount(len(payload)) > maxDataLen {
+			return &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxDataLen)}
+		}
+		frame := &wire.DatagramFrame{DataLenPresent: true, Data: make([]byte, len(payload))}
+		copy(frame.Data, payload)
+		frames[i] = frame
+	}
+	return c.datagramQueue.AddBatch(frames)
 }
 
 // ReceiveDatagram gets a message received in a QUIC datagram, as specified in RFC 9221.

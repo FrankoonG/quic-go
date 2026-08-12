@@ -1,6 +1,8 @@
 package quic
 
 import (
+	"errors"
+	"io"
 	"net"
 
 	"github.com/FrankoonG/quic-go/internal/protocol"
@@ -19,6 +21,10 @@ type queueEntry struct {
 	buf     *packetBuffer
 	gsoSize uint16
 	ecn     protocol.ECN
+}
+
+type batchSendConn interface {
+	WriteBatch([]queueEntry) (completed int, err error)
 }
 
 type sendQueue struct {
@@ -87,7 +93,38 @@ func (h *sendQueue) Run() error {
 			// make sure that all queued packets are actually sent out
 			shouldClose = true
 		case e := <-h.queue:
-			if err := h.conn.Write(e.buf.Data, e.gsoSize, e.ecn); err != nil {
+			entries := [sendQueueCapacity]queueEntry{e}
+			count := 1
+			if _, ok := h.conn.(batchSendConn); ok {
+			drain:
+				for count < len(entries) {
+					select {
+					case next := <-h.queue:
+						entries[count] = next
+						count++
+					default:
+						break drain
+					}
+				}
+			}
+
+			var err error
+			if count > 1 {
+				completed, batchErr := h.conn.(batchSendConn).WriteBatch(entries[:count])
+				if completed < 0 || completed > count {
+					err = errors.New("invalid UDP batch completion count")
+				} else if completed < count && batchErr == nil {
+					err = io.ErrShortWrite
+				} else {
+					err = batchErr
+				}
+			} else {
+				err = h.conn.Write(e.buf.Data, e.gsoSize, e.ecn)
+			}
+			for i := 0; i < count; i++ {
+				entries[i].buf.Release()
+			}
+			if err != nil {
 				// This additional check enables:
 				// 1. Checking for "datagram too large" message from the kernel, as such,
 				// 2. Path MTU discovery,and
@@ -96,7 +133,6 @@ func (h *sendQueue) Run() error {
 					return err
 				}
 			}
-			e.buf.Release()
 			select {
 			case h.available <- struct{}{}:
 			default:

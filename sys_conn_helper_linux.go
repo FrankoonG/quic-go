@@ -21,6 +21,8 @@ const (
 
 const ecnIPv4DataLen = 1
 
+const platformSupportsWriteBatch = true
+
 const batchSize = 8 // needs to smaller than MaxUint8 (otherwise the type of oobConn.readPos has to be changed)
 
 var kernelVersionMajor int
@@ -113,7 +115,7 @@ func isGSOError(err error) bool {
 func isPermissionError(err error) bool {
 	var serr *os.SyscallError
 	if errors.As(err, &serr) {
-		return serr.Syscall == "sendmsg" && serr.Err == unix.EPERM
+		return (serr.Syscall == "sendmsg" || serr.Syscall == "sendmmsg") && serr.Err == unix.EPERM
 	}
 	return false
 }

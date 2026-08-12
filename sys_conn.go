@@ -39,6 +39,20 @@ type rawConn interface {
 	capabilities() connCapabilities
 }
 
+type packetWrite struct {
+	data    []byte
+	gsoSize uint16
+	ecn     protocol.ECN
+}
+
+// rawPacketBatchWriter is an optional Linux fast path. A successful prefix is
+// exact: packets before completed reached the kernel, while completed and its
+// suffix did not. Callers close the QUIC connection on non-recoverable suffix
+// errors, just as they do after a failed single WritePacket.
+type rawPacketBatchWriter interface {
+	WritePacketBatch([]packetWrite, net.Addr, []byte) (completed int, err error)
+}
+
 // OOBCapablePacketConn is a connection that allows the reading of ECN bits from the IP header.
 // If the PacketConn passed to the [Transport] satisfies this interface, quic-go will use it.
 // In this case, ReadMsgUDP() will be used instead of ReadFrom() to read packets.

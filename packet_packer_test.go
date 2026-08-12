@@ -668,6 +668,56 @@ func TestPackDatagramFrames(t *testing.T) {
 	require.NotEmpty(t, buffer.Data)
 }
 
+func TestAppendDatagramGSOPacketPadsOnlyWhenAnotherDatagramIsQueued(t *testing.T) {
+	const maxPacketSize protocol.ByteCount = 1200
+	mockCtrl := gomock.NewController(t)
+	tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveServer)
+	sealer := newMockShortHeaderSealer(mockCtrl)
+
+	for i := range 2 {
+		tp.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: bytes.Repeat([]byte{byte(i + 1)}, 100)})
+	}
+	for i := range 2 {
+		tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true)
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(40+i), protocol.PacketNumberLen2)
+		tp.pnManager.EXPECT().PopPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(40 + i))
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+		tp.framer.EXPECT().HasData()
+	}
+
+	first := getLargePacketBuffer()
+	packet, err := tp.packer.AppendDatagramGSOPacket(first, maxPacketSize, monotime.Now(), protocol.Version1)
+	require.NoError(t, err)
+	require.Len(t, packet.Frames, 1)
+	require.Equal(t, maxPacketSize, first.Len())
+
+	second := getLargePacketBuffer()
+	packet, err = tp.packer.AppendDatagramGSOPacket(second, maxPacketSize, monotime.Now(), protocol.Version1)
+	require.NoError(t, err)
+	require.Len(t, packet.Frames, 1)
+	require.Less(t, second.Len(), maxPacketSize)
+}
+
+func TestAppendPacketNeverPadsQueuedDatagramOutsideGSOFastPath(t *testing.T) {
+	const maxPacketSize protocol.ByteCount = 1200
+	mockCtrl := gomock.NewController(t)
+	tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveServer)
+	sealer := newMockShortHeaderSealer(mockCtrl)
+	for i := range 2 {
+		tp.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: bytes.Repeat([]byte{byte(i + 1)}, 100)})
+	}
+	tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true)
+	tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(50), protocol.PacketNumberLen2)
+	tp.pnManager.EXPECT().PopPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(50))
+	tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+	tp.framer.EXPECT().HasData()
+
+	buffer := getPacketBuffer()
+	_, err := tp.packer.AppendPacket(buffer, maxPacketSize, monotime.Now(), protocol.Version1)
+	require.NoError(t, err)
+	require.Less(t, buffer.Len(), maxPacketSize)
+}
+
 func TestPackLargeDatagramFrame(t *testing.T) {
 	// If a packet contains an ACK, and doesn't have enough space for the DATAGRAM frame,
 	// it should be skipped. It will be packed in the next packet.

@@ -26,6 +26,66 @@ func TestDatagramQueuePeekAndPop(t *testing.T) {
 	require.Nil(t, queue.Peek())
 }
 
+func TestDatagramQueueAddBatchIsOrderedAndWakesOnce(t *testing.T) {
+	wakes := 0
+	queue := newDatagramQueue(func() { wakes++ }, utils.DefaultLogger)
+	frames := []*wire.DatagramFrame{
+		{Data: []byte("one")}, {Data: []byte("two")}, {Data: []byte("three")},
+	}
+	require.NoError(t, queue.AddBatch(frames))
+	require.Equal(t, 1, wakes)
+	for _, want := range frames {
+		require.Same(t, want, queue.Peek())
+		queue.Pop()
+	}
+	require.Nil(t, queue.Peek())
+}
+
+func TestDatagramQueueRejectsImpossibleBatchWithoutEnqueue(t *testing.T) {
+	queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+	frames := make([]*wire.DatagramFrame, maxDatagramSendQueueLen+1)
+	for i := range frames {
+		frames[i] = &wire.DatagramFrame{Data: []byte{byte(i)}}
+	}
+	require.Error(t, queue.AddBatch(frames))
+	require.Nil(t, queue.Peek())
+}
+
+func TestDatagramQueueRejectsBatchAfterClose(t *testing.T) {
+	queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+	queue.CloseWithError(assert.AnError)
+	require.ErrorIs(t, queue.AddBatch([]*wire.DatagramFrame{{Data: []byte("late")}}), assert.AnError)
+	require.Nil(t, queue.Peek())
+}
+
+func TestDatagramQueueCloseUnblocksBatchWaitingForCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+		for range maxDatagramSendQueueLen {
+			require.NoError(t, queue.Add(&wire.DatagramFrame{Data: []byte{0}}))
+		}
+		result := make(chan error, 1)
+		go func() {
+			result <- queue.AddBatch([]*wire.DatagramFrame{{Data: []byte("one")}, {Data: []byte("two")}})
+		}()
+		synctest.Wait()
+		select {
+		case <-result:
+			t.Fatal("batch should wait for capacity")
+		default:
+		}
+
+		queue.CloseWithError(assert.AnError)
+		synctest.Wait()
+		select {
+		case err := <-result:
+			require.ErrorIs(t, err, assert.AnError)
+		default:
+			t.Fatal("close did not unblock batch")
+		}
+	})
+}
+
 func TestDatagramQueueSendQueueLength(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		queue := newDatagramQueue(func() {}, utils.DefaultLogger)
