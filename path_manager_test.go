@@ -113,7 +113,10 @@ func TestPathManagerIntentionalMigration(t *testing.T) {
 	require.True(t, shouldSwitch)
 
 	// now switch to the new path
-	pm.SwitchToPath(&net.UDPAddr{IP: net.IPv4(5, 6, 7, 8), Port: 1000})
+	selected, ok := pm.PathIDForAddr(&net.UDPAddr{IP: net.IPv4(5, 6, 7, 8), Port: 1000})
+	require.True(t, ok)
+	require.Equal(t, pathID(1), selected)
+	pm.CommitPathSwitch(selected)
 
 	// switching to the path removes other paths
 	connID, frames, shouldSwitch = pm.HandlePacket(&net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1000}, now, nil, false)
@@ -250,7 +253,8 @@ func TestPathManagerLimits(t *testing.T) {
 
 	// switching to a new path frees is up all paths
 	var f1 []ackhandler.Frame
-	pm.SwitchToPath(&net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1000})
+	selected, _ := pm.PathIDForAddr(&net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1000})
+	pm.CommitPathSwitch(selected)
 	for i := range maxPaths {
 		connID, frames, _ := pm.HandlePacket(&net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 3000 + i}, now, nil, true)
 		if i == 0 {

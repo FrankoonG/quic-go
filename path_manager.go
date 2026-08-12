@@ -158,12 +158,21 @@ func (pm *pathManager) HandlePathResponseFrame(f *wire.PathResponseFrame) {
 	}
 }
 
-// SwitchToPath is called when the connection switches to a new path
-func (pm *pathManager) SwitchToPath(addr net.Addr) {
-	// retire all other paths
+func (pm *pathManager) PathIDForAddr(addr net.Addr) (pathID, bool) {
 	for _, path := range pm.paths {
 		if addrsEqual(path.addr, addr) {
-			pm.logger.Debugf("switching to path %d (%s)", path.id, addr)
+			return path.id, true
+		}
+	}
+	return invalidPathID, false
+}
+
+// CommitPathSwitch retires all nonselected probing CIDs and clears the peer
+// path table after the connection has promoted the selected path CID.
+func (pm *pathManager) CommitPathSwitch(selected pathID) {
+	for _, path := range pm.paths {
+		if path.id == selected {
+			pm.logger.Debugf("switching to path %d (%s)", path.id, path.addr)
 			continue
 		}
 		pm.retireConnID(path.id)

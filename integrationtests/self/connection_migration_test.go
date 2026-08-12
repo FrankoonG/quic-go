@@ -55,7 +55,7 @@ func TestConnectionMigration(t *testing.T) {
 	require.NoError(t, proxy.Start())
 	defer proxy.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	conn, err := tr1.Dial(ctx, proxy.LocalAddr(), getTLSClientConfig(), getQuicConfig(nil))
@@ -141,4 +141,26 @@ func TestConnectionMigration(t *testing.T) {
 	// some path probing might have happened
 	require.Less(t, int(packetsPath2.Load()-c2BeforeSwitch), 20)
 	require.Equal(t, tr1.Conn.LocalAddr(), conn.LocalAddr())
+
+	// Continue switching on the same connection beyond the peer's active CID
+	// pool size. Close each predecessor handle after the next path is active so
+	// that both CID promotion and path-scoped CID retirement are exercised.
+	activePath := path2
+	activeTransport := tr1
+	for migration := 2; migration < 10; migration++ {
+		time.Sleep(3 * rtt)
+		nextTransport := tr1
+		if activeTransport == tr1 {
+			nextTransport = tr2
+		}
+		nextPath, err := conn.AddPath(nextTransport)
+		require.NoError(t, err)
+		require.NoError(t, nextPath.Probe(ctx))
+		require.NoError(t, nextPath.Switch())
+		sendAndReceiveFile(t)
+		require.Equal(t, nextTransport.Conn.LocalAddr(), conn.LocalAddr())
+		require.NoError(t, activePath.Close())
+		activePath = nextPath
+		activeTransport = nextTransport
+	}
 }

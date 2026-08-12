@@ -563,6 +563,11 @@ func (c *Conn) preSetup() {
 // run the connection main loop
 func (c *Conn) run() (err error) {
 	defer func() { c.ctxCancel(err) }()
+	defer func() {
+		if pm := c.pathManagerOutgoing.Load(); pm != nil {
+			pm.Close()
+		}
+	}()
 
 	defer func() {
 		// drain queued packets that will never be processed
@@ -705,9 +710,16 @@ runLoop:
 		if c.perspective == protocol.PerspectiveClient {
 			pm := c.pathManagerOutgoing.Load()
 			if pm != nil {
-				tr, ok := pm.ShouldSwitchPath()
+				for pm.RetireNextPath() {
+				}
+				request, ok := pm.NextPathToSwitch()
 				if ok {
-					c.switchToNewPath(tr, now)
+					if !c.connIDManager.PromoteConnIDForPath(request.id) {
+						pm.CompletePathSwitch(request, errors.New("connection ID for path switch is unavailable"))
+					} else {
+						c.switchToNewPath(request.path.tr, now)
+						pm.CompletePathSwitch(request, nil)
+					}
 				}
 			}
 		}
@@ -744,6 +756,9 @@ runLoop:
 	closeErr := c.closeErr.Load()
 	c.cryptoStreamHandler.Close()
 	c.sendQueue.Close() // close the send queue before sending the CONNECTION_CLOSE
+	if pm := c.pathManagerOutgoing.Load(); pm != nil {
+		pm.Close()
+	}
 	c.handleCloseError(closeErr)
 	if c.qlogger != nil {
 		if e := (&errCloseForRecreating{}); !errors.As(closeErr.err, &e) {
@@ -1290,7 +1305,11 @@ func (c *Conn) handleShortHeaderPacket(
 	if !shouldSwitchPath || pn != c.largestRcvdAppData {
 		return true, nil
 	}
-	c.pathManager.SwitchToPath(p.remoteAddr)
+	pathID, ok := c.pathManager.PathIDForAddr(p.remoteAddr)
+	if !ok || !c.connIDManager.PromoteConnIDForPath(pathID) {
+		return false, errors.New("connection ID for peer path switch is unavailable")
+	}
+	c.pathManager.CommitPathSwitch(pathID)
 	c.sentPacketHandler.MigratedPath(p.rcvTime, protocol.ByteCount(c.config.InitialPacketSize))
 	maxPacketSize := protocol.ByteCount(protocol.MaxPacketBufferSize)
 	if c.peerParams.MaxUDPPayloadSize > 0 && c.peerParams.MaxUDPPayloadSize < maxPacketSize {
@@ -3079,6 +3098,11 @@ func (c *Conn) getPathManager() *pathManagerOutgoing {
 }
 
 func (c *Conn) AddPath(t *Transport) (*Path, error) {
+	select {
+	case <-c.ctx.Done():
+		return nil, context.Cause(c.ctx)
+	default:
+	}
 	if c.perspective == protocol.PerspectiveServer {
 		return nil, errors.New("server cannot initiate connection migration")
 	}
@@ -3088,7 +3112,8 @@ func (c *Conn) AddPath(t *Transport) (*Path, error) {
 	if err := t.init(false); err != nil {
 		return nil, err
 	}
-	return c.getPathManager().NewPath(
+	pm := c.getPathManager()
+	path := pm.NewPath(
 		t,
 		200*time.Millisecond, // initial RTT estimate
 		func() {
@@ -3102,7 +3127,18 @@ func (c *Conn) AddPath(t *Transport) (*Path, error) {
 				},
 			)
 		},
-	), nil
+	)
+	if path == nil {
+		return nil, ErrPathClosed
+	}
+	select {
+	case <-c.ctx.Done():
+		_ = path.Close()
+		pm.Close()
+		return nil, context.Cause(c.ctx)
+	default:
+	}
+	return path, nil
 }
 
 // HandshakeComplete blocks until the handshake completes (or fails).

@@ -224,6 +224,12 @@ func (h *connIDManager) shouldUpdateConnID() bool {
 	if !h.handshakeComplete {
 		return false
 	}
+	// Path-scoped IDs must remain newer than the active ID so that a later
+	// promotion preserves the manager's monotonically retired sequence model.
+	// CID rotation is optional, so defer it while any path owns a probing ID.
+	if len(h.pathProbing) > 0 {
+		return false
+	}
 	// initiate the first change as early as possible (after handshake completion)
 	if len(h.queue) > 0 && h.activeSequenceNumber == 0 {
 		return true
@@ -292,6 +298,37 @@ func (h *connIDManager) RetireConnIDForPath(pathID pathID) {
 	})
 	h.removeStatelessResetToken(entry.StatelessResetToken)
 	delete(h.pathProbing, pathID)
+}
+
+// PromoteConnIDForPath makes a path-scoped destination connection ID the
+// active ID. It must be called on the connection run loop, immediately before
+// switching the network path. The old active ID is retired, while the promoted
+// ID keeps its already-registered stateless reset token.
+func (h *connIDManager) PromoteConnIDForPath(pathID pathID) bool {
+	h.assertNotClosed()
+	if h.activeConnectionID.Len() == 0 {
+		return true
+	}
+
+	entry, ok := h.pathProbing[pathID]
+	if !ok {
+		return false
+	}
+	h.queueControlFrame(&wire.RetireConnectionIDFrame{
+		SequenceNumber: h.activeSequenceNumber,
+	})
+	h.highestRetired = max(h.highestRetired, h.activeSequenceNumber)
+	if h.activeStatelessResetToken != nil {
+		h.removeStatelessResetToken(*h.activeStatelessResetToken)
+	}
+
+	delete(h.pathProbing, pathID)
+	h.activeSequenceNumber = entry.SequenceNumber
+	h.activeConnectionID = entry.ConnectionID
+	h.activeStatelessResetToken = &entry.StatelessResetToken
+	h.packetsSinceLastChange = 0
+	h.packetsPerConnectionID = protocol.PacketsPerConnectionID/2 + uint32(h.rand.Int31n(protocol.PacketsPerConnectionID))
+	return true
 }
 
 func (h *connIDManager) IsActiveStatelessResetToken(token protocol.StatelessResetToken) bool {
