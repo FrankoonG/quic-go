@@ -431,10 +431,14 @@ func (t *Transport) init(allowZeroLengthConnIDs bool) error {
 
 // WriteTo sends a packet on the underlying connection.
 func (t *Transport) WriteTo(b []byte, addr net.Addr) (int, error) {
+	return t.writeTo(b, addr, packetInfo{})
+}
+
+func (t *Transport) writeTo(b []byte, addr net.Addr, info packetInfo) (int, error) {
 	if err := t.init(false); err != nil {
 		return 0, err
 	}
-	return t.conn.WritePacket(b, addr, nil, 0, protocol.ECNUnsupported)
+	return t.conn.WritePacket(b, addr, info.OOB(), 0, protocol.ECNUnsupported)
 }
 
 func (t *Transport) runSendQueue() {
@@ -567,6 +571,7 @@ func (t *Transport) handlePacket(p receivedPacket) {
 	if len(p.data) == 0 {
 		return
 	}
+	p.ingress = t
 	if !wire.IsPotentialQUICPacket(p.data[0]) && !wire.IsLongHeaderPacket(p.data[0]) {
 		t.handleNonQUICPacket(p)
 		return

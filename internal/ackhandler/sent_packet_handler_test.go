@@ -202,6 +202,50 @@ func TestSentPacketHandlerAcknowledgeSkippedPacket(t *testing.T) {
 	require.ErrorContains(t, err, fmt.Sprintf("received an ACK for skipped packet number: %d (1-RTT)", skippedPN))
 }
 
+func TestSentPacketHandlerAccountsForPackedPacketThatWasNotSent(t *testing.T) {
+	sph := NewSentPacketHandler(
+		0,
+		1200,
+		utils.NewRTTStats(),
+		&utils.ConnectionStats{},
+		false,
+		false,
+		nil,
+		protocol.PerspectiveClient,
+		nil,
+		utils.DefaultLogger,
+	)
+
+	now := monotime.Now()
+	notSent := sph.PopPacketNumber(protocol.Encryption1RTT)
+	sph.PacketNotSent(protocol.Encryption1RTT, notSent)
+
+	next := sph.PopPacketNumber(protocol.Encryption1RTT)
+	require.Greater(t, next, notSent)
+	require.NotPanics(t, func() {
+		sph.SentPacket(
+			now,
+			next,
+			protocol.InvalidPacketNumber,
+			nil,
+			[]Frame{{Frame: &wire.PingFrame{}}},
+			protocol.Encryption1RTT,
+			protocol.ECNNon,
+			1200,
+			false,
+			false,
+		)
+	})
+
+	_, err := sph.ReceivedAck(
+		&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: notSent, Largest: next}}},
+		protocol.Encryption1RTT,
+		monotime.Now(),
+	)
+	require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.ProtocolViolation})
+	require.ErrorContains(t, err, fmt.Sprintf("received an ACK for skipped packet number: %d", notSent))
+}
+
 func TestSentPacketHandlerRTTAckEliciting(t *testing.T) {
 	var eventRecorder events.Recorder
 

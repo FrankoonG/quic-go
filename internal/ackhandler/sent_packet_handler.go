@@ -978,6 +978,13 @@ func (h *sentPacketHandler) PopPacketNumber(encLevel protocol.EncryptionLevel) p
 	return pn
 }
 
+// PacketNotSent accounts for a packet number that was consumed while packing,
+// but whose datagram wasn't written to the network. QUIC packet numbers must
+// never be reused, and sent packet history still needs a sequential gap.
+func (h *sentPacketHandler) PacketNotSent(encLevel protocol.EncryptionLevel, pn protocol.PacketNumber) {
+	h.getPacketNumberSpace(encLevel).history.SkippedPacket(pn)
+}
+
 func (h *sentPacketHandler) SendMode(now monotime.Time) SendMode {
 	numTrackedPackets := h.appDataPackets.history.Len()
 	if h.initialPackets != nil {

@@ -49,6 +49,7 @@ type receivedPacket struct {
 	buffer *packetBuffer
 
 	remoteAddr net.Addr
+	ingress    *Transport
 	rcvTime    monotime.Time
 	data       []byte
 
@@ -67,6 +68,7 @@ func (p *receivedPacket) Size() protocol.ByteCount { return protocol.ByteCount(l
 func (p *receivedPacket) Clone() *receivedPacket {
 	return &receivedPacket{
 		remoteAddr: p.remoteAddr,
+		ingress:    p.ingress,
 		rcvTime:    p.rcvTime,
 		data:       p.data,
 		buffer:     p.buffer,
@@ -143,6 +145,8 @@ type Conn struct {
 	pathManager         *pathManager
 	largestRcvdAppData  protocol.PacketNumber
 	pathManagerOutgoing atomic.Pointer[pathManagerOutgoing]
+	deferPathValidation bool
+	pendingPathProbes   []*pathProbeState
 
 	streamsMap      *streamsMap
 	connIDManager   *connIDManager
@@ -723,6 +727,13 @@ runLoop:
 				}
 			}
 		}
+		// Candidate path validation uses its own transport. It must not wait for
+		// the active path's send queue or congestion state, since those are often
+		// exactly what prompted migration.
+		if _, err := c.sendPathProbe(now); err != nil {
+			c.setCloseError(&closeError{err: err})
+			break runLoop
+		}
 
 		if c.sendQueue.WouldBlock() {
 			// The send queue is still busy sending out packets. Wait until there's space to enqueue new packets.
@@ -1268,16 +1279,49 @@ func (c *Conn) handleShortHeaderPacket(
 			})
 		}
 	}
+	c.deferPathValidation = c.perspective == protocol.PerspectiveClient
+	c.pendingPathProbes = c.pendingPathProbes[:0]
+	defer func() {
+		c.deferPathValidation = false
+		c.pendingPathProbes = c.pendingPathProbes[:0]
+	}()
 	isNonProbing, pathChallenge, err := c.handleUnpackedShortHeaderPacket(destConnID, pn, data, p.ecn, p.rcvTime, log)
 	if err != nil {
 		return false, err
+	}
+	// RFC 9000 section 8.2.2 requires PATH_RESPONSE to be sent on the
+	// network path where PATH_CHALLENGE was received. In particular, a
+	// candidate Transport must not queue this response on the old active
+	// send queue.
+	if c.perspective == protocol.PerspectiveClient && pathChallenge != nil {
+		if err := c.sendPathResponse(p.ingress, p.remoteAddr, p.info, pathChallenge, p.rcvTime, datagramID); err != nil {
+			c.logger.Debugf("failed to send PATH_RESPONSE on ingress path: %s", err)
+			return true, nil
+		}
+	}
+	if c.perspective == protocol.PerspectiveClient {
+		if pm := c.pathManagerOutgoing.Load(); pm != nil {
+			for _, probe := range c.pendingPathProbes {
+				pm.CompletePathValidation(probe)
+			}
+		}
+		c.pendingPathProbes = c.pendingPathProbes[:0]
 	}
 
 	// In RFC 9000, only the client can migrate between paths.
 	if c.perspective == protocol.PerspectiveClient {
 		return true, nil
 	}
+	// Even if the packet came from the currently active peer address, a
+	// PATH_CHALLENGE still requires an immediate same-path response. This is
+	// observable when a client migrates back to the address the server still
+	// considers active.
 	if addrsEqual(p.remoteAddr, c.RemoteAddr()) {
+		if pathChallenge != nil {
+			if err := c.sendPathResponse(p.ingress, p.remoteAddr, p.info, pathChallenge, p.rcvTime, datagramID); err != nil {
+				c.logger.Debugf("failed to send PATH_RESPONSE on active ingress path: %s", err)
+			}
+		}
 		return true, nil
 	}
 
@@ -1296,9 +1340,30 @@ func (c *Conn) handleShortHeaderPacket(
 			return true, err
 		}
 		c.logger.Debugf("sending path probe packet to %s", p.remoteAddr)
-		c.logShortHeaderPacketWithDatagramID(probe, protocol.ECNNon, buf.Len(), false, datagramID)
-		c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, p.rcvTime)
-		c.sendQueue.SendProbe(buf, p.remoteAddr)
+		if p.ingress != nil {
+			defer buf.Release()
+			n, writeErr := p.ingress.writeTo(buf.Data, p.remoteAddr, p.info)
+			if writeErr == nil && n != len(buf.Data) {
+				writeErr = io.ErrShortWrite
+			}
+			if writeErr != nil {
+				c.sentPacketHandler.PacketNotSent(protocol.Encryption1RTT, probe.PacketNumber)
+				c.logger.Debugf("failed to send path probe packet on ingress path: %s", writeErr)
+				return true, nil
+			}
+			c.logShortHeaderPacketWithDatagramID(probe, protocol.ECNNon, buf.Len(), false, datagramID)
+			c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, p.rcvTime)
+		} else {
+			c.logShortHeaderPacketWithDatagramID(probe, protocol.ECNNon, buf.Len(), false, datagramID)
+			c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, p.rcvTime)
+			c.sendQueue.SendProbe(buf, p.remoteAddr)
+		}
+	} else if pathChallenge != nil {
+		// A response is mandatory even when the server can't allocate a spare
+		// destination CID for its own challenge on this candidate path.
+		if err := c.sendPathResponse(p.ingress, p.remoteAddr, p.info, pathChallenge, p.rcvTime, datagramID); err != nil {
+			c.logger.Debugf("failed to send PATH_RESPONSE without a path-scoped CID: %s", err)
+		}
 	}
 	// We only switch paths in response to the highest-numbered non-probing packet,
 	// see section 9.3 of RFC 9000.
@@ -1961,6 +2026,9 @@ func (c *Conn) handleFrame(
 		err = c.handleNewTokenFrame(frame)
 	case *wire.NewConnectionIDFrame:
 		err = c.connIDManager.Add(frame)
+		if err == nil && c.pathManagerOutgoing.Load() != nil {
+			c.scheduleSending()
+		}
 	case *wire.RetireConnectionIDFrame:
 		err = c.connIDGenerator.Retire(frame.SequenceNumber, destConnID, rcvTime.Add(3*c.rttStats.PTO(false)))
 	case *wire.HandshakeDoneFrame:
@@ -2066,9 +2134,41 @@ func (c *Conn) handleHandshakeEvents(now monotime.Time) error {
 }
 
 func (c *Conn) handlePathChallengeFrame(f *wire.PathChallengeFrame) {
-	if c.perspective == protocol.PerspectiveClient {
-		c.queueControlFrame(&wire.PathResponseFrame{Data: f.Data})
+	// The packet-level handler sends the response after preserving ingress
+	// transport identity. Queuing it here would route it over the active path.
+}
+
+func (c *Conn) sendPathResponse(
+	ingress *Transport,
+	remoteAddr net.Addr,
+	info packetInfo,
+	challenge *wire.PathChallengeFrame,
+	now monotime.Time,
+	datagramID qlog.DatagramID,
+) error {
+	frames := []ackhandler.Frame{{Frame: &wire.PathResponseFrame{Data: challenge.Data}}}
+	probe, buf, err := c.packer.PackPathProbePacket(c.connIDManager.Get(), frames, c.version)
+	if err != nil {
+		return err
 	}
+	if ingress == nil {
+		c.logShortHeaderPacketWithDatagramID(probe, protocol.ECNNon, buf.Len(), false, datagramID)
+		c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, now)
+		c.sendQueue.SendProbe(buf, remoteAddr)
+		return nil
+	}
+	defer buf.Release()
+	n, writeErr := ingress.writeTo(buf.Data, remoteAddr, info)
+	if writeErr == nil && n != len(buf.Data) {
+		writeErr = io.ErrShortWrite
+	}
+	if writeErr != nil {
+		c.sentPacketHandler.PacketNotSent(protocol.Encryption1RTT, probe.PacketNumber)
+		return writeErr
+	}
+	c.logShortHeaderPacketWithDatagramID(probe, protocol.ECNNon, buf.Len(), false, datagramID)
+	c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, now)
+	return nil
 }
 
 func (c *Conn) handlePathResponseFrame(f *wire.PathResponseFrame) error {
@@ -2090,7 +2190,13 @@ func (c *Conn) handlePathResponseFrameClient(f *wire.PathResponseFrame) error {
 			ErrorMessage: "unexpected PATH_RESPONSE frame",
 		}
 	}
-	pm.HandlePathResponseFrame(f)
+	if probe := pm.MatchPathResponseFrame(f); probe != nil {
+		if c.deferPathValidation {
+			c.pendingPathProbes = append(c.pendingPathProbes, probe)
+		} else {
+			pm.CompletePathValidation(probe)
+		}
+	}
 	return nil
 }
 
@@ -2506,25 +2612,46 @@ func (c *Conn) triggerSending(now monotime.Time) error {
 	}
 }
 
-func (c *Conn) sendPackets(now monotime.Time) error {
+// sendPathProbe handles client-initiated path validation independently from
+// the active path's congestion state. Path probes are accounted separately by
+// the sent packet handler, and waiting for SendAny can deadlock validation when
+// an application deliberately quiesces the active path during migration.
+func (c *Conn) sendPathProbe(now monotime.Time) (bool, error) {
 	if c.perspective == protocol.PerspectiveClient && c.handshakeConfirmed {
 		if pm := c.pathManagerOutgoing.Load(); pm != nil {
-			connID, frame, tr, ok := pm.NextPathToProbe()
+			attempt, ok := pm.NextPathProbeAttempt()
 			if ok {
-				probe, buf, err := c.packer.PackPathProbePacket(connID, []ackhandler.Frame{frame}, c.version)
+				probe, buf, err := c.packer.PackPathProbePacket(attempt.connID, []ackhandler.Frame{attempt.frame}, c.version)
 				if err != nil {
-					return err
+					pm.CompletePathProbe(attempt, err)
+					return true, err
 				}
-				c.logger.Debugf("sending path probe packet from %s", c.LocalAddr())
+				defer buf.Release()
+				n, writeErr := attempt.transport.WriteTo(buf.Data, c.conn.RemoteAddr())
+				if writeErr == nil && n != len(buf.Data) {
+					writeErr = io.ErrShortWrite
+				}
+				if writeErr != nil {
+					c.sentPacketHandler.PacketNotSent(protocol.Encryption1RTT, probe.PacketNumber)
+					pm.CompletePathProbe(attempt, &PathProbeError{Err: writeErr})
+					c.logger.Debugf("failed to write path probe packet from %s: %s", c.LocalAddr(), writeErr)
+					c.scheduleSending()
+					return true, nil
+				}
+				c.logger.Debugf("sent path probe packet from %s", c.LocalAddr())
 				c.logShortHeaderPacket(probe, protocol.ECNNon, buf.Len())
 				c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, now)
-				tr.WriteTo(buf.Data, c.conn.RemoteAddr())
+				pm.CompletePathProbe(attempt, nil)
 				// There's (likely) more data to send. Loop around again.
 				c.scheduleSending()
-				return nil
+				return true, nil
 			}
 		}
 	}
+	return false, nil
+}
+
+func (c *Conn) sendPackets(now monotime.Time) error {
 
 	// Path MTU Discovery
 	// Can't use GSO, since we need to send a single packet that's larger than our current maximum size.

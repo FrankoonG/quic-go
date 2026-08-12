@@ -86,6 +86,15 @@ type testConnection struct {
 	remoteAddr *net.UDPAddr
 }
 
+type pathProbePacketConn struct {
+	net.PacketConn
+	writeTo func([]byte, net.Addr) (int, error)
+}
+
+func (c *pathProbePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	return c.writeTo(p, addr)
+}
+
 func (tc *testConnection) receivedPacketHandler() *ackhandler.ReceivedPacketHandler {
 	return &tc.conn.receivedPacketHandler
 }
@@ -3379,6 +3388,290 @@ func TestConnectionMigration(t *testing.T) {
 	t.Run("enabled", func(t *testing.T) {
 		testConnectionMigration(t, true)
 	})
+}
+
+func TestConnectionMigrationProbeDoesNotWaitForActivePathSendMode(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	sph := mockackhandler.NewMockSentPacketHandler(mockCtrl)
+	tc := newClientTestConnection(
+		t, mockCtrl, nil, false,
+		connectionOptHandshakeConfirmed(), connectionOptSentPacketHandler(sph),
+	)
+	tc.conn.peerParams = &wire.TransportParameters{}
+
+	udpConn := newUDPConnLocalhost(t)
+	tr := &Transport{
+		Conn: &pathProbePacketConn{
+			PacketConn: udpConn,
+			writeTo:    func(p []byte, _ net.Addr) (int, error) { return len(p), nil },
+		},
+		StatelessResetKey: &StatelessResetKey{},
+	}
+	t.Cleanup(func() {
+		tc.conn.getPathManager().Close()
+		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+		tc.conn.connIDGenerator.RemoveAll()
+		_ = tr.Close()
+	})
+	path, err := tc.conn.AddPath(tr)
+	require.NoError(t, err)
+	require.NotNil(t, path)
+
+	tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any())
+	_, err = tc.conn.handleFrame(&wire.NewConnectionIDFrame{
+		SequenceNumber: 1,
+		ConnectionID:   protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
+	}, protocol.Encryption1RTT, tc.destConnID, monotime.Now())
+	require.NoError(t, err)
+
+	probeCtx, cancelProbe := context.WithCancel(context.Background())
+	probeDone := make(chan error, 1)
+	go func() { probeDone <- path.Probe(probeCtx) }()
+	require.Eventually(t, func() bool {
+		pm := tc.conn.pathManagerOutgoing.Load()
+		if pm == nil {
+			return false
+		}
+		pm.mx.Lock()
+		defer pm.mx.Unlock()
+		return len(pm.pathsToProbe) == 1
+	}, time.Second, time.Millisecond)
+
+	buf := getPacketBuffer()
+	buf.Data = append(buf.Data, []byte("path probe")...)
+	tc.packer.EXPECT().PackPathProbePacket(gomock.Any(), gomock.Any(), protocol.Version1).Return(
+		shortHeaderPacket{PacketNumber: 1, Length: protocol.ByteCount(len("path probe")), IsPathProbePacket: true}, buf, nil,
+	)
+	sph.EXPECT().SentPacket(
+		gomock.Any(), protocol.PacketNumber(1), protocol.InvalidPacketNumber,
+		gomock.Any(), gomock.Any(), protocol.Encryption1RTT, protocol.ECNNon,
+		protocol.ByteCount(len("path probe")), false, true,
+	)
+
+	// No SendMode expectation is installed. Candidate path validation is
+	// independent from the active path's DATA credit.
+	sent, err := tc.conn.sendPathProbe(monotime.Now())
+	require.NoError(t, err)
+	require.True(t, sent)
+
+	cancelProbe()
+	require.ErrorIs(t, <-probeDone, context.Canceled)
+	require.NoError(t, path.Close())
+}
+
+func TestConnectionMigrationProbeWriteFailureOnlyFailsCandidatePath(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	sph := mockackhandler.NewMockSentPacketHandler(mockCtrl)
+	tc := newClientTestConnection(
+		t, mockCtrl, nil, false,
+		connectionOptHandshakeConfirmed(), connectionOptSentPacketHandler(sph),
+	)
+	tc.conn.peerParams = &wire.TransportParameters{}
+
+	writeErr := errors.New("candidate socket unavailable")
+	udpConn := newUDPConnLocalhost(t)
+	tr := &Transport{
+		Conn: &pathProbePacketConn{
+			PacketConn: udpConn,
+			writeTo:    func([]byte, net.Addr) (int, error) { return 0, writeErr },
+		},
+		StatelessResetKey: &StatelessResetKey{},
+	}
+	t.Cleanup(func() {
+		tc.conn.getPathManager().Close()
+		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+		tc.conn.connIDGenerator.RemoveAll()
+		_ = tr.Close()
+	})
+	path, err := tc.conn.AddPath(tr)
+	require.NoError(t, err)
+
+	tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any())
+	_, err = tc.conn.handleFrame(&wire.NewConnectionIDFrame{
+		SequenceNumber: 1,
+		ConnectionID:   protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
+	}, protocol.Encryption1RTT, tc.destConnID, monotime.Now())
+	require.NoError(t, err)
+
+	probeDone := make(chan error, 1)
+	go func() { probeDone <- path.Probe(context.Background()) }()
+	require.Eventually(t, func() bool {
+		pm := tc.conn.pathManagerOutgoing.Load()
+		if pm == nil {
+			return false
+		}
+		pm.mx.Lock()
+		defer pm.mx.Unlock()
+		return len(pm.pathsToProbe) == 1
+	}, time.Second, time.Millisecond)
+
+	buf := getPacketBuffer()
+	buf.Data = append(buf.Data, []byte("path probe")...)
+	tc.packer.EXPECT().PackPathProbePacket(gomock.Any(), gomock.Any(), protocol.Version1).Return(
+		shortHeaderPacket{PacketNumber: 1, Length: protocol.ByteCount(len("path probe")), IsPathProbePacket: true}, buf, nil,
+	)
+	sph.EXPECT().PacketNotSent(protocol.Encryption1RTT, protocol.PacketNumber(1))
+
+	sent, err := tc.conn.sendPathProbe(monotime.Now())
+	require.NoError(t, err)
+	require.True(t, sent)
+	probeErr := <-probeDone
+	var typedProbeErr *PathProbeError
+	require.ErrorAs(t, probeErr, &typedProbeErr)
+	require.ErrorIs(t, probeErr, ErrPathProbeWrite)
+	require.ErrorIs(t, probeErr, writeErr)
+	select {
+	case <-tc.conn.Context().Done():
+		t.Fatal("candidate path write failure closed the active connection")
+	default:
+	}
+	require.NoError(t, path.Close())
+}
+
+func TestConnectionMigrationNewConnectionIDWakesQueuedProbe(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	tc := newClientTestConnection(t, mockCtrl, nil, false, connectionOptHandshakeConfirmed())
+	tc.conn.peerParams = &wire.TransportParameters{}
+
+	udpConn := newUDPConnLocalhost(t)
+	tr := &Transport{
+		Conn: &pathProbePacketConn{
+			PacketConn: udpConn,
+			writeTo:    func(p []byte, _ net.Addr) (int, error) { return len(p), nil },
+		},
+		StatelessResetKey: &StatelessResetKey{},
+	}
+	t.Cleanup(func() {
+		tc.conn.getPathManager().Close()
+		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+		tc.conn.connIDGenerator.RemoveAll()
+		_ = tr.Close()
+	})
+	path, err := tc.conn.AddPath(tr)
+	require.NoError(t, err)
+
+	probeCtx, cancelProbe := context.WithCancel(context.Background())
+	probeDone := make(chan error, 1)
+	go func() { probeDone <- path.Probe(probeCtx) }()
+	require.Eventually(t, func() bool {
+		pm := tc.conn.pathManagerOutgoing.Load()
+		if pm == nil {
+			return false
+		}
+		pm.mx.Lock()
+		defer pm.mx.Unlock()
+		return len(pm.pathsToProbe) == 1
+	}, time.Second, time.Millisecond)
+
+	// Consume the original wake and prove that the queued request remains when
+	// no path-scoped connection ID is available.
+	select {
+	case <-tc.conn.sendingScheduled:
+	default:
+	}
+	attempt, ok := tc.conn.getPathManager().NextPathProbeAttempt()
+	require.False(t, ok)
+	require.Nil(t, attempt)
+
+	tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any())
+	_, err = tc.conn.handleFrame(&wire.NewConnectionIDFrame{
+		SequenceNumber: 1,
+		ConnectionID:   protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
+	}, protocol.Encryption1RTT, tc.destConnID, monotime.Now())
+	require.NoError(t, err)
+	select {
+	case <-tc.conn.sendingScheduled:
+	case <-time.After(time.Second):
+		t.Fatal("NEW_CONNECTION_ID did not wake a queued path probe")
+	}
+
+	attempt, ok = tc.conn.getPathManager().NextPathProbeAttempt()
+	require.True(t, ok)
+	require.Equal(t, protocol.ParseConnectionID([]byte{1, 2, 3, 4}), attempt.connID)
+	tc.conn.getPathManager().CompletePathProbe(attempt, nil)
+	cancelProbe()
+	require.ErrorIs(t, <-probeDone, context.Canceled)
+	require.NoError(t, path.Close())
+}
+
+func TestConnectionMigrationProbeBypassesBlockedActiveSendQueue(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	sph := mockackhandler.NewMockSentPacketHandler(mockCtrl)
+	sender := NewMockSender(mockCtrl)
+	tc := newClientTestConnection(
+		t, mockCtrl, nil, false,
+		connectionOptHandshakeConfirmed(),
+		connectionOptSentPacketHandler(sph),
+		connectionOptSender(sender),
+	)
+	tc.conn.peerParams = &wire.TransportParameters{}
+
+	probeWritten := make(chan struct{})
+	udpConn := newUDPConnLocalhost(t)
+	tr := &Transport{
+		Conn: &pathProbePacketConn{
+			PacketConn: udpConn,
+			writeTo: func(p []byte, _ net.Addr) (int, error) {
+				select {
+				case <-probeWritten:
+				default:
+					close(probeWritten)
+				}
+				return len(p), nil
+			},
+		},
+		StatelessResetKey: &StatelessResetKey{},
+	}
+	defer tr.Close()
+	path, err := tc.conn.AddPath(tr)
+	require.NoError(t, err)
+
+	tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any())
+	_, err = tc.conn.handleFrame(&wire.NewConnectionIDFrame{
+		SequenceNumber: 1,
+		ConnectionID:   protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
+	}, protocol.Encryption1RTT, tc.destConnID, monotime.Now())
+	require.NoError(t, err)
+
+	buf := getPacketBuffer()
+	buf.Data = append(buf.Data, []byte("path probe")...)
+	tc.packer.EXPECT().PackPathProbePacket(gomock.Any(), gomock.Any(), protocol.Version1).Return(
+		shortHeaderPacket{PacketNumber: 1, Length: protocol.ByteCount(len("path probe")), IsPathProbePacket: true}, buf, nil,
+	)
+	sph.EXPECT().GetLossDetectionTimeout().AnyTimes()
+	sph.EXPECT().SentPacket(
+		gomock.Any(), protocol.PacketNumber(1), protocol.InvalidPacketNumber,
+		gomock.Any(), gomock.Any(), protocol.Encryption1RTT, protocol.ECNNon,
+		protocol.ByteCount(len("path probe")), false, true,
+	)
+	sender.EXPECT().Run()
+	sender.EXPECT().WouldBlock().Return(true).AnyTimes()
+	sender.EXPECT().Available().Return(make(chan struct{})).AnyTimes()
+
+	probeCtx, cancelProbe := context.WithCancel(context.Background())
+	probeDone := make(chan error, 1)
+	go func() { probeDone <- path.Probe(probeCtx) }()
+	errDone := make(chan error, 1)
+	go func() { errDone <- tc.conn.run() }()
+
+	select {
+	case <-probeWritten:
+	case <-time.After(time.Second):
+		t.Fatal("candidate path probe waited for the blocked active send queue")
+	}
+
+	cancelProbe()
+	require.ErrorIs(t, <-probeDone, context.Canceled)
+	sender.EXPECT().Close()
+	tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+	tc.connRunner.EXPECT().RemoveResetToken(gomock.Any()).MaxTimes(1)
+	tc.conn.destroy(nil)
+	select {
+	case err := <-errDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("connection run loop did not stop")
+	}
 }
 
 func testConnectionMigration(t *testing.T, enabled bool) {

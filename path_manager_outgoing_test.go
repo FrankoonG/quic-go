@@ -2,15 +2,26 @@ package quic
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go/internal/ackhandler"
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/internal/synctest"
 	"github.com/quic-go/quic-go/internal/wire"
 
 	"github.com/stretchr/testify/require"
 )
+
+func nextPathToProbe(pm *pathManagerOutgoing) (_ protocol.ConnectionID, _ ackhandler.Frame, _ *Transport, hasPath bool) {
+	attempt, ok := pm.NextPathProbeAttempt()
+	if !ok {
+		return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
+	}
+	pm.CompletePathProbe(attempt, nil)
+	return attempt.connID, attempt.frame, attempt.transport, true
+}
 
 func TestPathManagerOutgoingPathProbing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -27,7 +38,7 @@ func TestPathManagerOutgoingPathProbing(t *testing.T) {
 			func() {},
 		)
 
-		_, _, _, ok := pm.NextPathToProbe()
+		_, _, _, ok := nextPathToProbe(pm)
 		require.False(t, ok)
 
 		tr1 := &Transport{}
@@ -42,7 +53,7 @@ func TestPathManagerOutgoingPathProbing(t *testing.T) {
 		synctest.Wait()
 
 		require.False(t, enabled)
-		connID, f, tr, ok := pm.NextPathToProbe()
+		connID, f, tr, ok := nextPathToProbe(pm)
 		require.True(t, ok)
 		require.Equal(t, tr1, tr)
 		require.Equal(t, protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8}), connID)
@@ -50,7 +61,7 @@ func TestPathManagerOutgoingPathProbing(t *testing.T) {
 		pc := f.Frame.(*wire.PathChallengeFrame)
 		require.True(t, enabled)
 
-		_, _, _, ok = pm.NextPathToProbe()
+		_, _, _, ok = nextPathToProbe(pm)
 		require.False(t, ok)
 
 		select {
@@ -132,7 +143,7 @@ func TestPathManagerOutgoingRetiresConnectionIDAfterValidatedPathClose(t *testin
 		probeDone := make(chan error, 1)
 		go func() { probeDone <- path.Probe(context.Background()) }()
 		synctest.Wait()
-		_, frame, _, ok := pm.NextPathToProbe()
+		_, frame, _, ok := nextPathToProbe(pm)
 		require.True(t, ok)
 		challenge := frame.Frame.(*wire.PathChallengeFrame)
 		pm.HandlePathResponseFrame(&wire.PathResponseFrame{Data: challenge.Data})
@@ -160,13 +171,133 @@ func TestPathManagerOutgoingDoesNotRetireUnallocatedConnectionID(t *testing.T) {
 		probeDone := make(chan error, 1)
 		go func() { probeDone <- path.Probe(probeCtx) }()
 		synctest.Wait()
-		_, _, _, ok := pm.NextPathToProbe()
+		_, _, _, ok := nextPathToProbe(pm)
 		require.False(t, ok)
 		cancelProbe()
 		synctest.Wait()
 		require.ErrorIs(t, <-probeDone, context.Canceled)
 		require.NoError(t, path.Close())
 		require.Empty(t, retired)
+	})
+}
+
+func TestPathManagerOutgoingKeepsProbeQueuedUntilConnectionIDAvailable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var connIDAvailable bool
+		pm := newPathManagerOutgoing(
+			func(pathID) (protocol.ConnectionID, bool) {
+				if !connIDAvailable {
+					return protocol.ConnectionID{}, false
+				}
+				return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
+			},
+			func(pathID) {},
+			func() {},
+		)
+		path := pm.NewPath(&Transport{}, time.Second, func() {})
+		probeCtx, cancelProbe := context.WithCancel(context.Background())
+		probeDone := make(chan error, 1)
+		go func() { probeDone <- path.Probe(probeCtx) }()
+		synctest.Wait()
+
+		attempt, ok := pm.NextPathProbeAttempt()
+		require.False(t, ok)
+		require.Nil(t, attempt)
+		pm.mx.Lock()
+		require.Equal(t, []pathProbeRequest{{pathID: path.id, generation: 1}}, pm.pathsToProbe)
+		pm.mx.Unlock()
+
+		connIDAvailable = true
+		attempt, ok = pm.NextPathProbeAttempt()
+		require.True(t, ok)
+		require.Equal(t, protocol.ParseConnectionID([]byte{1, 2, 3, 4}), attempt.connID)
+		pm.CompletePathProbe(attempt, nil)
+
+		cancelProbe()
+		synctest.Wait()
+		require.ErrorIs(t, <-probeDone, context.Canceled)
+		require.NoError(t, path.Close())
+	})
+}
+
+func TestPathManagerOutgoingIgnoresCompletionFromPreviousProbeGeneration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pm := newPathManagerOutgoing(
+			func(pathID) (protocol.ConnectionID, bool) {
+				return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
+			},
+			func(pathID) {},
+			func() {},
+		)
+		path := pm.NewPath(&Transport{}, time.Second, func() {})
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		done1 := make(chan error, 1)
+		go func() { done1 <- path.Probe(ctx1) }()
+		synctest.Wait()
+		attempt1, ok := pm.NextPathProbeAttempt()
+		require.True(t, ok)
+
+		cancel1()
+		synctest.Wait()
+		require.ErrorIs(t, <-done1, context.Canceled)
+
+		done2 := make(chan error, 1)
+		go func() { done2 <- path.Probe(context.Background()) }()
+		synctest.Wait()
+		attempt2, ok := pm.NextPathProbeAttempt()
+		require.True(t, ok)
+		require.NotEqual(t, attempt1.probe.generation, attempt2.probe.generation)
+
+		oldErr := &PathProbeError{Err: errors.New("old candidate failed late")}
+		pm.CompletePathProbe(attempt1, oldErr)
+		synctest.Wait()
+		select {
+		case err := <-done2:
+			t.Fatalf("old generation completed new probe: %v", err)
+		default:
+		}
+
+		pm.CompletePathProbe(attempt2, nil)
+		challenge := attempt2.frame.Frame.(*wire.PathChallengeFrame)
+		pm.HandlePathResponseFrame(&wire.PathResponseFrame{Data: challenge.Data})
+		synctest.Wait()
+		require.NoError(t, <-done2)
+		require.NoError(t, path.Close())
+	})
+}
+
+func TestPathManagerOutgoingDropsQueuedRetriesAfterProbeWriteFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pm := newPathManagerOutgoing(
+			func(pathID) (protocol.ConnectionID, bool) {
+				return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
+			},
+			func(pathID) {},
+			func() {},
+		)
+		path := pm.NewPath(&Transport{}, time.Millisecond, func() {})
+		done := make(chan error, 1)
+		go func() { done <- path.Probe(context.Background()) }()
+		synctest.Wait()
+
+		attempt, ok := pm.NextPathProbeAttempt()
+		require.True(t, ok)
+		// Model a timer retry racing with candidate write completion.
+		pm.enqueueProbe(path, attempt.probe)
+		writeErr := &PathProbeError{Err: errors.New("candidate write failed")}
+		pm.CompletePathProbe(attempt, writeErr)
+		synctest.Wait()
+		require.ErrorIs(t, <-done, writeErr)
+
+		retry, ok := pm.NextPathProbeAttempt()
+		require.False(t, ok)
+		require.Nil(t, retry)
+		pm.enqueueProbe(path, attempt.probe)
+		retry, ok = pm.NextPathProbeAttempt()
+		require.False(t, ok)
+		require.Nil(t, retry)
+		require.NoError(t, path.Close())
 	})
 }
 
@@ -210,7 +341,7 @@ func TestPathManagerOutgoingCloseResolvesPendingOperations(t *testing.T) {
 		probeDone := make(chan error, 1)
 		go func() { probeDone <- path.Probe(context.Background()) }()
 		synctest.Wait()
-		_, frame, _, ok := pm.NextPathToProbe()
+		_, frame, _, ok := nextPathToProbe(pm)
 		require.True(t, ok)
 		challenge := frame.Frame.(*wire.PathChallengeFrame)
 		pm.HandlePathResponseFrame(&wire.PathResponseFrame{Data: challenge.Data})
@@ -241,7 +372,7 @@ func TestPathManagerOutgoingRetransmissions(t *testing.T) {
 			func() { scheduledSending <- struct{}{} },
 		)
 
-		_, _, _, ok := pm.NextPathToProbe()
+		_, _, _, ok := nextPathToProbe(pm)
 		require.False(t, ok)
 
 		tr1 := &Transport{}
@@ -258,7 +389,7 @@ func TestPathManagerOutgoingRetransmissions(t *testing.T) {
 				case <-done:
 					return
 				}
-				_, f, _, ok := pm.NextPathToProbe()
+				_, f, _, ok := nextPathToProbe(pm)
 				if !ok {
 					// should never happen
 					pathChallengeChan <- [8]byte{}
@@ -374,7 +505,7 @@ func TestPathManagerOutgoingAbandonPath(t *testing.T) {
 		// closing the path multiple times is ok
 		require.NoError(t, p1.Close())
 		require.NoError(t, p1.Close())
-		_, _, _, ok := pm.NextPathToProbe()
+		_, _, _, ok := nextPathToProbe(pm)
 		require.False(t, ok)
 
 		synctest.Wait()
@@ -393,7 +524,7 @@ func TestPathManagerOutgoingAbandonPath(t *testing.T) {
 		// wait for the path to be queued for probing
 		synctest.Wait()
 
-		connID, f, _, ok := pm.NextPathToProbe()
+		connID, f, _, ok := nextPathToProbe(pm)
 		require.True(t, ok)
 		require.Equal(t, protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8}), connID)
 
@@ -402,7 +533,7 @@ func TestPathManagerOutgoingAbandonPath(t *testing.T) {
 		require.True(t, pm.RetireNextPath())
 		require.Equal(t, []pathID{p2.id}, retiredPaths)
 		pm.HandlePathResponseFrame(&wire.PathResponseFrame{Data: f.Frame.(*wire.PathChallengeFrame).Data})
-		_, _, _, ok = pm.NextPathToProbe()
+		_, _, _, ok = nextPathToProbe(pm)
 		require.False(t, ok)
 		// it's not possible to switch to an abandoned path
 		require.ErrorIs(t, p2.Switch(), ErrPathClosed)
