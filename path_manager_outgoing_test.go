@@ -181,6 +181,88 @@ func TestPathManagerOutgoingDoesNotRetireUnallocatedConnectionID(t *testing.T) {
 	})
 }
 
+func TestPathManagerOutgoingCancellationRemovesQueuedGeneration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pm := newPathManagerOutgoing(
+			func(pathID) (protocol.ConnectionID, bool) {
+				return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
+			},
+			func(pathID) {},
+			func() {},
+		)
+		path := pm.NewPath(&Transport{}, time.Second, func() {})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- path.Probe(ctx) }()
+		synctest.Wait()
+
+		pm.mx.Lock()
+		require.Equal(t, []pathProbeRequest{{pathID: path.id, generation: 1}}, pm.pathsToProbe)
+		pm.mx.Unlock()
+
+		cancel()
+		synctest.Wait()
+		require.ErrorIs(t, <-done, context.Canceled)
+		attempt, ok := pm.NextPathProbeAttempt()
+		require.False(t, ok)
+		require.Nil(t, attempt)
+		pm.mx.Lock()
+		require.Empty(t, pm.pathsToProbe)
+		require.Nil(t, pm.paths[path.id].probe)
+		require.Empty(t, pm.paths[path.id].pathChallenges)
+		pm.mx.Unlock()
+		require.NoError(t, path.Close())
+	})
+}
+
+func TestPathProbeWaiterHonorsCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pm := newPathManagerOutgoing(
+			func(pathID) (protocol.ConnectionID, bool) {
+				return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
+			},
+			func(pathID) {},
+			func() {},
+		)
+		path := pm.NewPath(&Transport{}, time.Second, func() {})
+		firstDone := make(chan error, 1)
+		go func() { firstDone <- path.Probe(context.Background()) }()
+		synctest.Wait()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		secondDone := make(chan error, 1)
+		go func() { secondDone <- path.Probe(ctx) }()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		require.ErrorIs(t, <-secondDone, context.Canceled)
+
+		pm.Close()
+		synctest.Wait()
+		require.ErrorIs(t, <-firstDone, ErrPathClosed)
+		require.NoError(t, path.Close())
+	})
+}
+
+func TestPathProbeRejectsAlreadyCanceledContext(t *testing.T) {
+	pm := newPathManagerOutgoing(
+		func(pathID) (protocol.ConnectionID, bool) {
+			return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
+		},
+		func(pathID) {},
+		func() {},
+	)
+	path := pm.NewPath(&Transport{}, time.Second, func() {})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, path.Probe(ctx), context.Canceled)
+	pm.mx.Lock()
+	require.Empty(t, pm.paths)
+	require.Empty(t, pm.pathsToProbe)
+	pm.mx.Unlock()
+	require.NoError(t, path.Close())
+}
+
 func TestPathManagerOutgoingKeepsProbeQueuedUntilConnectionIDAvailable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var connIDAvailable bool
@@ -248,6 +330,14 @@ func TestPathManagerOutgoingIgnoresCompletionFromPreviousProbeGeneration(t *test
 		attempt2, ok := pm.NextPathProbeAttempt()
 		require.True(t, ok)
 		require.NotEqual(t, attempt1.probe.generation, attempt2.probe.generation)
+		oldChallenge := attempt1.frame.Frame.(*wire.PathChallengeFrame)
+		pm.HandlePathResponseFrame(&wire.PathResponseFrame{Data: oldChallenge.Data})
+		synctest.Wait()
+		select {
+		case err := <-done2:
+			t.Fatalf("old generation response completed new probe: %v", err)
+		default:
+		}
 
 		oldErr := &PathProbeError{Err: errors.New("old candidate failed late")}
 		pm.CompletePathProbe(attempt1, oldErr)
@@ -261,6 +351,56 @@ func TestPathManagerOutgoingIgnoresCompletionFromPreviousProbeGeneration(t *test
 		pm.CompletePathProbe(attempt2, nil)
 		challenge := attempt2.frame.Frame.(*wire.PathChallengeFrame)
 		pm.HandlePathResponseFrame(&wire.PathResponseFrame{Data: challenge.Data})
+		synctest.Wait()
+		require.NoError(t, <-done2)
+		require.NoError(t, path.Close())
+	})
+}
+
+func TestPathManagerOutgoingIgnoresDeferredValidationFromPreviousGeneration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pm := newPathManagerOutgoing(
+			func(pathID) (protocol.ConnectionID, bool) {
+				return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
+			},
+			func(pathID) {},
+			func() {},
+		)
+		path := pm.NewPath(&Transport{}, time.Second, func() {})
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		done1 := make(chan error, 1)
+		go func() { done1 <- path.Probe(ctx1) }()
+		synctest.Wait()
+		attempt1, ok := pm.NextPathProbeAttempt()
+		require.True(t, ok)
+		pm.CompletePathProbe(attempt1, nil)
+		challenge1 := attempt1.frame.Frame.(*wire.PathChallengeFrame)
+		deferred := pm.MatchPathResponseFrame(&wire.PathResponseFrame{Data: challenge1.Data})
+		require.Same(t, attempt1.probe, deferred)
+
+		cancel1()
+		synctest.Wait()
+		require.ErrorIs(t, <-done1, context.Canceled)
+
+		done2 := make(chan error, 1)
+		go func() { done2 <- path.Probe(context.Background()) }()
+		synctest.Wait()
+		attempt2, ok := pm.NextPathProbeAttempt()
+		require.True(t, ok)
+		require.NotEqual(t, attempt1.probe.generation, attempt2.probe.generation)
+
+		pm.CompletePathValidation(deferred)
+		synctest.Wait()
+		select {
+		case err := <-done2:
+			t.Fatalf("deferred old-generation validation completed new probe: %v", err)
+		default:
+		}
+
+		pm.CompletePathProbe(attempt2, nil)
+		challenge2 := attempt2.frame.Frame.(*wire.PathChallengeFrame)
+		pm.HandlePathResponseFrame(&wire.PathResponseFrame{Data: challenge2.Data})
 		synctest.Wait()
 		require.NoError(t, <-done2)
 		require.NoError(t, path.Close())
@@ -355,6 +495,12 @@ func TestPathManagerOutgoingCloseResolvesPendingOperations(t *testing.T) {
 		synctest.Wait()
 		require.ErrorIs(t, <-switchDone, ErrPathClosed)
 		require.ErrorIs(t, path.Probe(context.Background()), ErrPathClosed)
+		pm.mx.Lock()
+		require.Nil(t, pm.paths)
+		require.Empty(t, pm.pathsToProbe)
+		require.Empty(t, pm.pathsToRetire)
+		pm.mx.Unlock()
+		require.NoError(t, path.Close())
 	})
 }
 
@@ -537,5 +683,204 @@ func TestPathManagerOutgoingAbandonPath(t *testing.T) {
 		require.False(t, ok)
 		// it's not possible to switch to an abandoned path
 		require.ErrorIs(t, p2.Switch(), ErrPathClosed)
+	})
+}
+
+func TestPathManagerOutgoingBoundsOutstandingPathProbes(t *testing.T) {
+	connID := protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8})
+	var sendsScheduled int
+	pm := newPathManagerOutgoing(
+		func(pathID) (protocol.ConnectionID, bool) { return connID, true },
+		func(pathID) {},
+		func() { sendsScheduled++ },
+	)
+	path := pm.NewPath(&Transport{}, time.Second, func() {})
+	_, probe := pm.addPath(path, path.enablePath)
+	pm.enqueueProbe(path, probe)
+
+	attempts := make([]*pathProbeAttempt, 0, maxOutstandingPathProbes)
+	for range maxOutstandingPathProbes {
+		attempt, ok := pm.NextPathProbeAttempt()
+		require.True(t, ok)
+		pm.CompletePathProbe(attempt, nil)
+		attempts = append(attempts, attempt)
+		pm.enqueueProbe(path, probe)
+	}
+	require.Equal(t, maxOutstandingPathProbes, pm.outstandingPathProbes)
+	_, ok := pm.NextPathProbeAttempt()
+	require.False(t, ok)
+
+	// Releasing one packet makes exactly one queued retransmission eligible.
+	attempts[0].frame.Handler.OnLost(attempts[0].frame.Frame)
+	require.Equal(t, maxOutstandingPathProbes-1, pm.outstandingPathProbes)
+	require.Positive(t, sendsScheduled)
+	attempt, ok := pm.NextPathProbeAttempt()
+	require.True(t, ok)
+	pm.CompletePathProbe(attempt, nil)
+	require.Equal(t, maxOutstandingPathProbes, pm.outstandingPathProbes)
+
+	// A frame can only return its credit once.
+	attempt.frame.Handler.OnAcked(attempt.frame.Frame)
+	attempt.frame.Handler.OnLost(attempt.frame.Frame)
+	require.Equal(t, maxOutstandingPathProbes-1, pm.outstandingPathProbes)
+
+	// Migration starts a new credit epoch. A delayed callback from the old path
+	// must not release a packet sent in the new epoch.
+	pm.mx.Lock()
+	pm.resetPathProbeCreditsLocked()
+	pm.mx.Unlock()
+	pm.enqueueProbe(path, probe)
+	newAttempt, ok := pm.NextPathProbeAttempt()
+	require.True(t, ok)
+	pm.CompletePathProbe(newAttempt, nil)
+	require.Equal(t, 1, pm.outstandingPathProbes)
+	attempts[1].frame.Handler.OnAcked(attempts[1].frame.Frame)
+	require.Equal(t, 1, pm.outstandingPathProbes)
+	newAttempt.frame.Handler.OnLost(newAttempt.frame.Frame)
+	require.Zero(t, pm.outstandingPathProbes)
+
+	pm.Close()
+}
+
+func TestPathManagerOutgoingCoalescesRetryStormAtFullCredit(t *testing.T) {
+	const retryStorm = 10_000
+	connID := protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8})
+	var sendsScheduled int
+	pm := newPathManagerOutgoing(
+		func(pathID) (protocol.ConnectionID, bool) { return connID, true },
+		func(pathID) {},
+		func() { sendsScheduled++ },
+	)
+	path := pm.NewPath(&Transport{}, time.Second, func() {})
+	_, probe := pm.addPath(path, path.enablePath)
+
+	attempts := make([]*pathProbeAttempt, maxOutstandingPathProbes)
+	allChallenges := make([][8]byte, 0, 5*maxOutstandingPathProbes)
+	for i := range attempts {
+		pm.enqueueProbe(path, probe)
+		attempt, ok := pm.NextPathProbeAttempt()
+		require.True(t, ok)
+		pm.CompletePathProbe(attempt, nil)
+		attempts[i] = attempt
+		allChallenges = append(allChallenges, attempt.challenge)
+	}
+	require.Equal(t, maxOutstandingPathProbes, pm.outstandingPathProbes)
+	require.Len(t, pm.paths[path.id].pathChallenges, maxOutstandingPathProbes)
+
+	scheduledBeforeStorm := sendsScheduled
+	for range retryStorm {
+		pm.enqueueProbe(path, probe)
+	}
+	// Every retry preserves its run-loop wakeup, but they share one exact
+	// path+generation queue entry while credit is exhausted.
+	require.Equal(t, scheduledBeforeStorm+retryStorm, sendsScheduled)
+	require.Equal(t, []pathProbeRequest{{pathID: path.id, generation: probe.generation}}, pm.pathsToProbe)
+	require.Equal(t, 1, cap(pm.pathsToProbe))
+	require.Len(t, pm.paths[path.id].pathChallenges, maxOutstandingPathProbes)
+	attempt, ok := pm.NextPathProbeAttempt()
+	require.False(t, ok)
+	require.Nil(t, attempt)
+
+	// Repeatedly return one credit and refill it. Resolved challenges remain
+	// eligible for delayed responses only inside the same rolling bound.
+	for i := range 4 * maxOutstandingPathProbes {
+		slot := i % len(attempts)
+		attempts[slot].frame.Handler.OnLost(attempts[slot].frame.Frame)
+		attempt, ok := pm.NextPathProbeAttempt()
+		require.True(t, ok)
+		pm.CompletePathProbe(attempt, nil)
+		attempts[slot] = attempt
+		allChallenges = append(allChallenges, attempt.challenge)
+		pm.enqueueProbe(path, probe)
+		require.Len(t, pm.pathsToProbe, 1)
+		require.LessOrEqual(t, len(pm.paths[path.id].pathChallenges), maxOutstandingPathProbes)
+	}
+	require.Equal(t, allChallenges[len(allChallenges)-maxOutstandingPathProbes:], pm.paths[path.id].pathChallenges)
+
+	// Cancellation removes both the coalesced retry and retained history. Late
+	// callbacks still return their own current-epoch credits without requeueing.
+	pm.cancelProbe(path.id, probe)
+	require.Empty(t, pm.pathsToProbe)
+	require.Empty(t, pm.paths[path.id].pathChallenges)
+	require.Nil(t, pm.paths[path.id].probe)
+	scheduledAfterCancel := sendsScheduled
+	for _, attempt := range attempts {
+		attempt.frame.Handler.OnAcked(attempt.frame.Frame)
+	}
+	require.Zero(t, pm.outstandingPathProbes)
+	require.Equal(t, scheduledAfterCancel, sendsScheduled)
+	pm.Close()
+}
+
+func TestPathManagerOutgoingProbeQueueRejectsCoalescingKeyMutations(t *testing.T) {
+	connID := protocol.ParseConnectionID([]byte{1, 2, 3, 4})
+	pm := newPathManagerOutgoing(
+		func(pathID) (protocol.ConnectionID, bool) { return connID, true },
+		func(pathID) {},
+		func() {},
+	)
+	path1 := pm.NewPath(&Transport{}, time.Second, func() {})
+	path2 := pm.NewPath(&Transport{}, time.Second, func() {})
+	_, probe1 := pm.addPath(path1, path1.enablePath)
+	_, probe2 := pm.addPath(path2, path2.enablePath)
+
+	// Inject a stale generation to model the exact-key comparison mutations:
+	// path-only coalescing would suppress path1's live request, while
+	// generation-only coalescing would suppress path2's live request.
+	stale := pathProbeRequest{pathID: path1.id, generation: probe1.generation - 1}
+	pm.pathsToProbe = append(pm.pathsToProbe, stale)
+	for range 2 {
+		pm.enqueueProbe(path1, probe1)
+		pm.enqueueProbe(path2, probe2)
+	}
+	require.Equal(t, []pathProbeRequest{
+		stale,
+		{pathID: path1.id, generation: probe1.generation},
+		{pathID: path2.id, generation: probe2.generation},
+	}, pm.pathsToProbe)
+
+	attempt1, ok := pm.NextPathProbeAttempt()
+	require.True(t, ok)
+	require.Equal(t, path1.id, attempt1.pathID)
+	pm.CompletePathProbe(attempt1, nil)
+	attempt2, ok := pm.NextPathProbeAttempt()
+	require.True(t, ok)
+	require.Equal(t, path2.id, attempt2.pathID)
+	pm.CompletePathProbe(attempt2, nil)
+	_, ok = pm.NextPathProbeAttempt()
+	require.False(t, ok)
+
+	pm.Close()
+	// Old-epoch handlers must not mutate the reset credit domain.
+	attempt1.frame.Handler.OnLost(attempt1.frame.Frame)
+	attempt2.frame.Handler.OnAcked(attempt2.frame.Frame)
+	require.Zero(t, pm.outstandingPathProbes)
+}
+
+func TestPathOutgoingChallengeHistoryRejectsUnboundedRetentionMutation(t *testing.T) {
+	t.Run("oversized history", func(t *testing.T) {
+		path := &pathOutgoing{pathChallenges: make([][8]byte, 2*maxOutstandingPathProbes)}
+		for i := range path.pathChallenges {
+			path.pathChallenges[i][0] = byte(i)
+		}
+		challenge := [8]byte{0xff}
+		path.retainPathChallenge(challenge)
+
+		require.Len(t, path.pathChallenges, maxOutstandingPathProbes)
+		require.Equal(t, maxOutstandingPathProbes, cap(path.pathChallenges))
+		for i, retained := range path.pathChallenges[:maxOutstandingPathProbes-1] {
+			require.Equal(t, byte(maxOutstandingPathProbes+1+i), retained[0])
+		}
+		require.Equal(t, challenge, path.pathChallenges[maxOutstandingPathProbes-1])
+	})
+	t.Run("oversized backing array", func(t *testing.T) {
+		challenges := make([][8]byte, 2, 2*maxOutstandingPathProbes)
+		challenges[0][0], challenges[1][0] = 1, 2
+		path := &pathOutgoing{pathChallenges: challenges}
+		challenge := [8]byte{3}
+		path.retainPathChallenge(challenge)
+
+		require.Equal(t, [][8]byte{{1}, {2}, challenge}, path.pathChallenges)
+		require.Equal(t, maxOutstandingPathProbes, cap(path.pathChallenges))
 	})
 }

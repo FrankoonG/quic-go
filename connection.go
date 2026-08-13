@@ -766,10 +766,10 @@ runLoop:
 
 	closeErr := c.closeErr.Load()
 	c.cryptoStreamHandler.Close()
-	c.sendQueue.Close() // close the send queue before sending the CONNECTION_CLOSE
 	if pm := c.pathManagerOutgoing.Load(); pm != nil {
 		pm.Close()
 	}
+	c.sendQueue.Close() // close the send queue before sending the CONNECTION_CLOSE
 	c.handleCloseError(closeErr)
 	if c.qlogger != nil {
 		if e := (&errCloseForRecreating{}); !errors.As(closeErr.err, &e) {
@@ -2276,7 +2276,11 @@ func (c *Conn) handleDatagramFrame(f *wire.DatagramFrame) error {
 }
 
 func (c *Conn) setCloseError(e *closeError) {
-	c.closeErr.CompareAndSwap(nil, e)
+	if c.closeErr.CompareAndSwap(nil, e) {
+		if pm := c.pathManagerOutgoing.Load(); pm != nil {
+			pm.Close()
+		}
+	}
 	select {
 	case c.closeChan <- struct{}{}:
 	default:
@@ -2616,6 +2620,8 @@ func (c *Conn) triggerSending(now monotime.Time) error {
 // the active path's congestion state. Path probes are accounted separately by
 // the sent packet handler, and waiting for SendAny can deadlock validation when
 // an application deliberately quiesces the active path during migration.
+const pathProbeWriteTimeout = 100 * time.Millisecond
+
 func (c *Conn) sendPathProbe(now monotime.Time) (bool, error) {
 	if c.perspective == protocol.PerspectiveClient && c.handshakeConfirmed {
 		if pm := c.pathManagerOutgoing.Load(); pm != nil {
@@ -2627,11 +2633,15 @@ func (c *Conn) sendPathProbe(now monotime.Time) (bool, error) {
 					return true, err
 				}
 				defer buf.Release()
-				n, writeErr := attempt.transport.WriteTo(buf.Data, c.conn.RemoteAddr())
+				n, writeErr := attempt.transport.writePathProbe(
+					buf.Data,
+					c.conn.RemoteAddr(),
+					time.Now().Add(pathProbeWriteTimeout),
+				)
 				if writeErr == nil && n != len(buf.Data) {
 					writeErr = io.ErrShortWrite
 				}
-				if writeErr != nil {
+				if n != len(buf.Data) {
 					c.sentPacketHandler.PacketNotSent(protocol.Encryption1RTT, probe.PacketNumber)
 					pm.CompletePathProbe(attempt, &PathProbeError{Err: writeErr})
 					c.logger.Debugf("failed to write path probe packet from %s: %s", c.LocalAddr(), writeErr)
@@ -2641,6 +2651,12 @@ func (c *Conn) sendPathProbe(now monotime.Time) (bool, error) {
 				c.logger.Debugf("sent path probe packet from %s", c.LocalAddr())
 				c.logShortHeaderPacket(probe, protocol.ECNNon, buf.Len())
 				c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, now)
+				if writeErr != nil {
+					pm.CompletePathProbe(attempt, &PathProbeError{Err: writeErr})
+					c.logger.Debugf("path probe packet was fully written with a candidate-path diagnostic from %s: %s", c.LocalAddr(), writeErr)
+					c.scheduleSending()
+					return true, nil
+				}
 				pm.CompletePathProbe(attempt, nil)
 				// There's (likely) more data to send. Loop around again.
 				c.scheduleSending()
@@ -3269,6 +3285,9 @@ func (c *Conn) getPathManager() *pathManagerOutgoing {
 		c.scheduleSending,
 	)
 	if c.pathManagerOutgoing.CompareAndSwap(old, new) {
+		if c.closeErr.Load() != nil {
+			new.Close()
+		}
 		return new
 	}
 

@@ -140,6 +140,25 @@ func TestSentPacketHistoryRemovePackets(t *testing.T) {
 	require.False(t, hist.HasOutstandingPackets())
 }
 
+func TestSentPacketHistoryDeclareLostIsIdempotentForRemovedSlot(t *testing.T) {
+	hist := newSentPacketHistory(true)
+	hist.SentPacket(10, ackElicitingPacket())
+	hist.SentPacket(11, ackElicitingPacket())
+	hist.SentPacket(12, ackElicitingPacket())
+	require.Equal(t, 3, hist.NumOutstanding())
+
+	hist.DeclareLost(11)
+	require.Equal(t, 2, hist.NumOutstanding())
+	hist.DeclareLost(11)
+	require.Equal(t, 2, hist.NumOutstanding())
+
+	require.NoError(t, hist.Remove(10))
+	require.Equal(t, 1, hist.NumOutstanding())
+	hist.DeclareLost(12)
+	hist.DeclareLost(12)
+	require.Zero(t, hist.NumOutstanding())
+}
+
 func TestSentPacketHistoryFirstOutstandingPacket(t *testing.T) {
 	hist := newSentPacketHistory(true)
 

@@ -1517,6 +1517,7 @@ func TestSentPacketHandlerPathProbeAckAndLoss(t *testing.T) {
 	require.Equal(t, t1.Add(pathProbePacketLossTimeout), sph.GetLossDetectionTimeout())
 	require.NoError(t, sph.OnLossDetectionTimeout(sph.GetLossDetectionTimeout()))
 	require.Equal(t, []protocol.PacketNumber{pn1}, packets.Lost)
+	require.Equal(t, 2, sph.(*sentPacketHandler).appDataPackets.history.Len())
 	packets.Lost = packets.Lost[:0]
 
 	// receive a delayed ACK for the path probe packet
@@ -1530,6 +1531,75 @@ func TestSentPacketHandlerPathProbeAckAndLoss(t *testing.T) {
 	require.Empty(t, packets.Lost)
 
 	require.Equal(t, t2.Add(pathProbePacketLossTimeout), sph.GetLossDetectionTimeout())
+}
+
+func TestSentPacketHandlerPathProbeLossAfterPlaceholderLoss(t *testing.T) {
+	rttStats := utils.NewRTTStats()
+	rttStats.UpdateRTT(10*time.Millisecond, 0)
+
+	sph := NewSentPacketHandler(
+		0,
+		1200,
+		rttStats,
+		&utils.ConnectionStats{},
+		true,
+		false,
+		nil,
+		protocol.PerspectiveClient,
+		nil,
+		utils.DefaultLogger,
+	)
+	sph.DropPackets(protocol.EncryptionInitial, monotime.Now())
+	sph.DropPackets(protocol.EncryptionHandshake, monotime.Now())
+	h := sph.(*sentPacketHandler)
+
+	var packets packetTracker
+	sendPacket := func(t *testing.T, ti monotime.Time, isPathProbe bool) protocol.PacketNumber {
+		t.Helper()
+		pn := sph.PopPacketNumber(protocol.Encryption1RTT)
+		sph.SentPacket(ti, pn, protocol.InvalidPacketNumber, nil, []Frame{packets.NewPingFrame(pn)}, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, isPathProbe)
+		return pn
+	}
+
+	now := monotime.Now()
+	lowerPN := sendPacket(t, now, false)
+	probePN := sendPacket(t, now, true)
+	higherPN := sendPacket(t, now, false)
+	require.Equal(t, 2, h.appDataPackets.history.NumOutstanding())
+
+	// The ACK is reordered ahead of the lower regular packet and the probe. The
+	// probe placeholder has no send time, so regular loss detection removes it,
+	// while the recent lower packet keeps the history slice anchored.
+	_, err := sph.ReceivedAck(
+		&wire.AckFrame{AckRanges: ackRanges(higherPN)},
+		protocol.Encryption1RTT,
+		now.Add(time.Millisecond),
+	)
+	require.NoError(t, err)
+	require.Equal(t, []protocol.PacketNumber{higherPN}, packets.Acked)
+	require.Empty(t, packets.Lost)
+	require.Equal(t, 1, h.appDataPackets.history.NumOutstanding())
+	require.Equal(t, []protocol.PacketNumber{lowerPN}, h.appDataPackets.history.getPacketNumbers())
+	require.True(t, h.appDataPackets.history.HasOutstandingPathProbes())
+
+	packets.Reset()
+	require.NotPanics(t, func() {
+		require.NoError(t, sph.OnLossDetectionTimeout(now.Add(pathProbePacketLossTimeout)))
+	})
+	require.Equal(t, []protocol.PacketNumber{probePN, lowerPN}, packets.Lost)
+	require.Zero(t, h.appDataPackets.history.NumOutstanding())
+	require.False(t, h.appDataPackets.history.HasOutstandingPathProbes())
+
+	packets.Reset()
+	_, err = sph.ReceivedAck(
+		&wire.AckFrame{AckRanges: ackRanges(probePN)},
+		protocol.Encryption1RTT,
+		now.Add(pathProbePacketLossTimeout+time.Millisecond),
+	)
+	require.NoError(t, err)
+	require.NoError(t, sph.OnLossDetectionTimeout(now.Add(2*pathProbePacketLossTimeout)))
+	require.Empty(t, packets.Acked)
+	require.Empty(t, packets.Lost)
 }
 
 // The packet tracking logic is pretty complex.

@@ -387,7 +387,7 @@ func (t *Transport) init(allowZeroLengthConnIDs bool) error {
 		}
 
 		t.logger = utils.DefaultLogger // TODO: make this configurable
-		t.conn = conn
+		t.conn = serializeRawConn(conn, t.Conn)
 		t.handlers = make(map[protocol.ConnectionID]packetHandler)
 		t.resetTokens = make(map[protocol.StatelessResetToken]packetHandler)
 		t.listening = make(chan struct{})
@@ -439,6 +439,15 @@ func (t *Transport) writeTo(b []byte, addr net.Addr, info packetInfo) (int, erro
 		return 0, err
 	}
 	return t.conn.WritePacket(b, addr, info.OOB(), 0, protocol.ECNUnsupported)
+}
+
+func (t *Transport) writePathProbe(b []byte, addr net.Addr, deadline time.Time) (int, error) {
+	if err := t.init(false); err != nil {
+		return 0, err
+	}
+	return t.conn.(deadlineRawPacketWriter).WritePacketWithDeadline(
+		b, addr, nil, 0, protocol.ECNUnsupported, deadline,
+	)
 }
 
 func (t *Transport) runSendQueue() {

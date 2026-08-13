@@ -240,6 +240,11 @@ func (h *sentPacketHistory) DeclareLost(pn protocol.PacketNumber) {
 		return
 	}
 	p := h.packets[idx]
+	// A path-probe placeholder can be removed first by ordinary loss
+	// detection while its independent probe-history entry remains live.
+	if p == nil {
+		return
+	}
 	if p.Outstanding() {
 		h.numOutstanding--
 		if h.numOutstanding < 0 {

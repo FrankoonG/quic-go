@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -51,6 +52,97 @@ type packetWrite struct {
 // errors, just as they do after a failed single WritePacket.
 type rawPacketBatchWriter interface {
 	WritePacketBatch([]packetWrite, net.Addr, []byte) (completed int, err error)
+}
+
+// deadlineRawPacketWriter serializes every write on a Transport and allows a
+// candidate-path probe to install a temporary deadline without affecting a
+// concurrent connection using the same UDP socket.
+type deadlineRawPacketWriter interface {
+	rawConn
+	WritePacketWithDeadline([]byte, net.Addr, []byte, uint16, protocol.ECN, time.Time) (int, error)
+}
+
+type serializedRawConn struct {
+	rawConn
+	packetConn net.PacketConn
+	writeGate  chan struct{}
+}
+
+type serializedBatchRawConn struct {
+	*serializedRawConn
+	batch rawPacketBatchWriter
+}
+
+func serializeRawConn(conn rawConn, packetConn net.PacketConn) rawConn {
+	serialized := &serializedRawConn{
+		rawConn:    conn,
+		packetConn: packetConn,
+		writeGate:  make(chan struct{}, 1),
+	}
+	if batch, ok := conn.(rawPacketBatchWriter); ok {
+		return &serializedBatchRawConn{serializedRawConn: serialized, batch: batch}
+	}
+	return serialized
+}
+
+func (c *serializedRawConn) WritePacket(
+	b []byte,
+	addr net.Addr,
+	packetInfoOOB []byte,
+	gsoSize uint16,
+	ecn protocol.ECN,
+) (int, error) {
+	c.writeGate <- struct{}{}
+	defer func() { <-c.writeGate }()
+	return c.rawConn.WritePacket(b, addr, packetInfoOOB, gsoSize, ecn)
+}
+
+func (c *serializedRawConn) WritePacketWithDeadline(
+	b []byte,
+	addr net.Addr,
+	packetInfoOOB []byte,
+	gsoSize uint16,
+	ecn protocol.ECN,
+	deadline time.Time,
+) (int, error) {
+	wait := time.Until(deadline)
+	if wait <= 0 {
+		return 0, os.ErrDeadlineExceeded
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case c.writeGate <- struct{}{}:
+		if !time.Now().Before(deadline) {
+			<-c.writeGate
+			return 0, os.ErrDeadlineExceeded
+		}
+	case <-timer.C:
+		return 0, os.ErrDeadlineExceeded
+	}
+	defer func() { <-c.writeGate }()
+	if err := c.packetConn.SetWriteDeadline(deadline); err != nil {
+		return 0, fmt.Errorf("set packet write deadline: %w", err)
+	}
+	n, writeErr := c.rawConn.WritePacket(b, addr, packetInfoOOB, gsoSize, ecn)
+	clearErr := c.packetConn.SetWriteDeadline(time.Time{})
+	if writeErr != nil {
+		return n, writeErr
+	}
+	if clearErr != nil {
+		return n, fmt.Errorf("clear packet write deadline: %w", clearErr)
+	}
+	return n, nil
+}
+
+func (c *serializedBatchRawConn) WritePacketBatch(
+	packets []packetWrite,
+	addr net.Addr,
+	packetInfoOOB []byte,
+) (int, error) {
+	c.writeGate <- struct{}{}
+	defer func() { <-c.writeGate }()
+	return c.batch.WritePacketBatch(packets, addr, packetInfoOOB)
 }
 
 // OOBCapablePacketConn is a connection that allows the reading of ECN bits from the IP header.
