@@ -169,7 +169,13 @@ type Conn struct {
 	packer        packer
 	mtuDiscoverer mtuDiscoverer // initialized when the transport parameters are received
 
+	// currentMTUEstimate is the current QUIC packet size estimate for the active
+	// path, capped by the peer's max_udp_payload_size once it is known.
 	currentMTUEstimate atomic.Uint32
+	// datagramSendStateMutex protects peerParams and datagram1RTTReady, and
+	// linearizes PMTU changes with DATAGRAM queue admission.
+	datagramSendStateMutex sync.RWMutex
+	datagram1RTTReady      bool
 
 	initialStream       *initialCryptoStream
 	handshakeStream     *cryptoStream
@@ -214,7 +220,7 @@ type Conn struct {
 	// pacingDeadline is the time when the next packet should be sent
 	pacingDeadline monotime.Time
 
-	peerParams *wire.TransportParameters
+	peerParams *wire.TransportParameters // protected by datagramSendStateMutex
 
 	timer *time.Timer
 	// keepAlivePingSent stores whether a keep alive PING is in flight.
@@ -326,7 +332,7 @@ var newConnection = func(
 		s.qlogger,
 		s.logger,
 	)
-	s.currentMTUEstimate.Store(uint32(estimateMaxPayloadSize(protocol.ByteCount(s.config.InitialPacketSize))))
+	s.currentMTUEstimate.Store(uint32(s.config.InitialPacketSize))
 	statelessResetToken := statelessResetter.GetStatelessResetToken(srcConnID)
 	params := &wire.TransportParameters{
 		InitialMaxStreamDataBidiLocal:   protocol.ByteCount(s.config.InitialStreamReceiveWindow),
@@ -455,7 +461,7 @@ var newClientConnection = func(
 		s.qlogger,
 		s.logger,
 	)
-	s.currentMTUEstimate.Store(uint32(estimateMaxPayloadSize(protocol.ByteCount(s.config.InitialPacketSize))))
+	s.currentMTUEstimate.Store(uint32(s.config.InitialPacketSize))
 	oneRTTStream := newCryptoStream()
 	params := &wire.TransportParameters{
 		InitialMaxStreamDataBidiRemote: protocol.ByteCount(s.config.InitialStreamReceiveWindow),
@@ -792,8 +798,17 @@ func (c *Conn) Context() context.Context {
 	return c.ctx
 }
 
-func (c *Conn) supportsDatagrams() bool {
-	return c.peerParams.MaxDatagramFrameSize > 0
+func (c *Conn) setPeerTransportParameters(params *wire.TransportParameters) {
+	c.datagramSendStateMutex.Lock()
+	c.peerParams = params
+	c.datagramSendStateMutex.Unlock()
+}
+
+func (c *Conn) peerTransportParameters() *wire.TransportParameters {
+	c.datagramSendStateMutex.RLock()
+	params := c.peerParams
+	c.datagramSendStateMutex.RUnlock()
+	return params
 }
 
 // ConnectionState returns basic details about the QUIC connection.
@@ -804,9 +819,9 @@ func (c *Conn) ConnectionState() ConnectionState {
 	cs := c.cryptoStreamHandler.ConnectionState()
 	c.connState.TLS = cs.ConnectionState
 	c.connState.Used0RTT = cs.Used0RTT
-	if c.peerParams != nil {
-		c.connState.SupportsDatagrams.Remote = c.supportsDatagrams()
-		c.connState.SupportsStreamResetPartialDelivery.Remote = c.peerParams.EnableResetStreamAt
+	if params := c.peerTransportParameters(); params != nil {
+		c.connState.SupportsDatagrams.Remote = params.MaxDatagramFrameSize > 0
+		c.connState.SupportsStreamResetPartialDelivery.Remote = params.EnableResetStreamAt
 	}
 	c.connState.SupportsDatagrams.Local = c.config.EnableDatagrams
 	c.connState.SupportsStreamResetPartialDelivery.Local = c.config.EnableStreamResetPartialDelivery
@@ -938,11 +953,13 @@ func (c *Conn) idleTimeoutStartTime() monotime.Time {
 }
 
 func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
-	initialPacketSize := protocol.ByteCount(c.config.InitialPacketSize)
+	initialPacketSize := c.initialPacketSizeForPeer()
+	c.resetDatagramPMTU(initialPacketSize)
 	c.sentPacketHandler.MigratedPath(now, initialPacketSize)
 	maxPacketSize := protocol.ByteCount(protocol.MaxPacketBufferSize)
-	if c.peerParams.MaxUDPPayloadSize > 0 && c.peerParams.MaxUDPPayloadSize < maxPacketSize {
-		maxPacketSize = c.peerParams.MaxUDPPayloadSize
+	params := c.peerTransportParameters()
+	if params.MaxUDPPayloadSize > 0 && params.MaxUDPPayloadSize < maxPacketSize {
+		maxPacketSize = params.MaxUDPPayloadSize
 	}
 	c.mtuDiscoverer.Reset(now, initialPacketSize, maxPacketSize)
 	c.conn = newSendConn(tr.conn, c.conn.RemoteAddr(), packetInfo{}, utils.DefaultLogger) // TODO: find a better way
@@ -953,6 +970,12 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 			c.destroyImpl(err)
 		}
 	}()
+}
+
+func (c *Conn) resetDatagramPMTU(mtu protocol.ByteCount) {
+	c.datagramSendStateMutex.Lock()
+	c.currentMTUEstimate.Store(uint32(mtu))
+	c.datagramSendStateMutex.Unlock()
 }
 
 func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
@@ -974,6 +997,12 @@ func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
 	// During a 0-RTT connection, the client is only allowed to use the new transport parameters for 1-RTT packets.
 	if c.perspective == protocol.PerspectiveClient {
 		c.applyTransportParameters()
+		// EventHandshakeComplete means that the client has 1-RTT write keys.
+		// Publish DATAGRAM readiness before HandshakeComplete is closed. Waiting
+		// for HANDSHAKE_DONE would reject sends immediately after Dial returns.
+		c.datagramSendStateMutex.Lock()
+		c.datagram1RTTReady = true
+		c.datagramSendStateMutex.Unlock()
 		return nil
 	}
 
@@ -1377,15 +1406,18 @@ func (c *Conn) handleShortHeaderPacket(
 		}
 		return true, nil
 	}
+	initialPacketSize := c.initialPacketSizeForPeer()
+	c.resetDatagramPMTU(initialPacketSize)
 	c.pathManager.CommitPathSwitch(pathID)
-	c.sentPacketHandler.MigratedPath(p.rcvTime, protocol.ByteCount(c.config.InitialPacketSize))
+	c.sentPacketHandler.MigratedPath(p.rcvTime, initialPacketSize)
 	maxPacketSize := protocol.ByteCount(protocol.MaxPacketBufferSize)
-	if c.peerParams.MaxUDPPayloadSize > 0 && c.peerParams.MaxUDPPayloadSize < maxPacketSize {
-		maxPacketSize = c.peerParams.MaxUDPPayloadSize
+	params := c.peerTransportParameters()
+	if params.MaxUDPPayloadSize > 0 && params.MaxUDPPayloadSize < maxPacketSize {
+		maxPacketSize = params.MaxUDPPayloadSize
 	}
 	c.mtuDiscoverer.Reset(
 		p.rcvTime,
-		protocol.ByteCount(c.config.InitialPacketSize),
+		initialPacketSize,
 		maxPacketSize,
 	)
 	c.conn.ChangeRemoteAddr(p.remoteAddr, p.info)
@@ -2256,9 +2288,15 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 	}
 	// If one of the acknowledged packets was a Path MTU probe packet, this might have increased the Path MTU estimate.
 	if c.mtuDiscoverer != nil {
-		if mtu := c.mtuDiscoverer.CurrentSize(); mtu > protocol.ByteCount(c.currentMTUEstimate.Load()) {
-			c.currentMTUEstimate.Store(uint32(mtu))
-			c.sentPacketHandler.SetMaxDatagramSize(mtu)
+		mtu := c.mtuDiscoverer.CurrentSize()
+		if mtu > protocol.ByteCount(c.currentMTUEstimate.Load()) {
+			c.datagramSendStateMutex.Lock()
+			mtu = capPacketSizeToPeer(mtu, c.peerParams)
+			if mtu > protocol.ByteCount(c.currentMTUEstimate.Load()) {
+				c.sentPacketHandler.SetMaxDatagramSize(mtu)
+				c.currentMTUEstimate.Store(uint32(mtu))
+			}
+			c.datagramSendStateMutex.Unlock()
 		}
 	}
 	return c.cryptoStreamHandler.SetLargest1RTTAcked(frame.LargestAcked())
@@ -2476,7 +2514,7 @@ func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) {
 		})
 	}
 
-	c.peerParams = params
+	c.setPeerTransportParameters(params)
 	c.connIDGenerator.SetMaxActiveConnIDs(params.ActiveConnectionIDLimit)
 	c.connFlowController.UpdateSendWindow(params.InitialMaxData)
 	c.streamsMap.HandleTransportParameters(params)
@@ -2493,14 +2531,15 @@ func (c *Conn) handleTransportParameters(params *wire.TransportParameters) error
 		}
 	}
 
-	if c.perspective == protocol.PerspectiveClient && c.peerParams != nil && c.ConnectionState().Used0RTT && !params.ValidForUpdate(c.peerParams) {
+	oldParams := c.peerTransportParameters()
+	if c.perspective == protocol.PerspectiveClient && oldParams != nil && c.ConnectionState().Used0RTT && !params.ValidForUpdate(oldParams) {
 		return &qerr.TransportError{
 			ErrorCode:    qerr.ProtocolViolation,
 			ErrorMessage: "server sent reduced limits after accepting 0-RTT data",
 		}
 	}
 
-	c.peerParams = params
+	c.setPeerTransportParameters(params)
 	// On the client side we have to wait for handshake completion.
 	// During a 0-RTT connection, we are only allowed to use the new transport parameters for 1-RTT packets.
 	if c.perspective == protocol.PerspectiveServer {
@@ -2543,7 +2582,7 @@ func (c *Conn) checkTransportParameters(params *wire.TransportParameters) error 
 }
 
 func (c *Conn) applyTransportParameters() {
-	params := c.peerParams
+	params := c.peerTransportParameters()
 	// Our local idle timeout will always be > 0.
 	c.idleTimeout = c.config.MaxIdleTimeout
 	// If the peer advertised an idle timeout, take the minimum of the values.
@@ -2568,9 +2607,14 @@ func (c *Conn) applyTransportParameters() {
 	if params.MaxUDPPayloadSize > 0 && params.MaxUDPPayloadSize < maxPacketSize {
 		maxPacketSize = params.MaxUDPPayloadSize
 	}
+	initialPacketSize := capPacketSizeToPeer(
+		protocol.ByteCount(c.config.InitialPacketSize),
+		params,
+	)
+	c.resetDatagramPMTU(initialPacketSize)
 	c.mtuDiscoverer = newMTUDiscoverer(
 		c.rttStats,
-		protocol.ByteCount(c.config.InitialPacketSize),
+		initialPacketSize,
 		maxPacketSize,
 		c.qlogger,
 	)
@@ -3110,12 +3154,13 @@ func (c *Conn) OpenUniStreamSync(ctx context.Context) (*SendStream, error) {
 }
 
 func (c *Conn) newFlowController(id protocol.StreamID) flowcontrol.StreamFlowController {
-	initialSendWindow := c.peerParams.InitialMaxStreamDataUni
+	params := c.peerTransportParameters()
+	initialSendWindow := params.InitialMaxStreamDataUni
 	if id.Type() == protocol.StreamTypeBidi {
 		if id.InitiatedBy() == c.perspective {
-			initialSendWindow = c.peerParams.InitialMaxStreamDataBidiRemote
+			initialSendWindow = params.InitialMaxStreamDataBidiRemote
 		} else {
-			initialSendWindow = c.peerParams.InitialMaxStreamDataBidiLocal
+			initialSendWindow = params.InitialMaxStreamDataBidiLocal
 		}
 	}
 	return flowcontrol.NewStreamFlowController(
@@ -3200,26 +3245,106 @@ func (c *Conn) onStreamCompleted(id protocol.StreamID) {
 // if the peer enabled datagram support.
 // There is no delivery guarantee for DATAGRAM frames, they are not retransmitted if lost.
 // The payload of the datagram needs to fit into a single QUIC packet.
-// In addition, a datagram may be dropped before being sent out if the available packet size suddenly decreases.
+// A successful return only means that the frame was queued. If the path MTU
+// decreases before it is packed, the frame can still be discarded.
 // If the payload is too large to be sent at the current time, a DatagramTooLargeError is returned.
 func (c *Conn) SendDatagram(p []byte) error {
-	if !c.supportsDatagrams() {
+	return c.addDatagramPayloads([][]byte{p})
+}
+
+// MaxDatagramPayloadSize returns the largest positive payload size that is
+// guaranteed, at the time of the call, to fit any valid 1-RTT short-header
+// packet shape under both the current path MTU and the peer's
+// max_udp_payload_size. It returns 0 when no positive payload can currently be
+// admitted, including before 1-RTT sending is ready, when DATAGRAM support is
+// unavailable, or after the DATAGRAM send queue is closed. An empty DATAGRAM
+// can still be admissible when this method returns 0; SendDatagram is
+// authoritative for that case unless queue admission is closed.
+//
+// This is a point-in-time queue-admission limit, not a reliable lifetime frame
+// budget. QUIC DATAGRAMs are not retransmitted, and a queued frame can be
+// discarded if a later path migration or PMTU decrease makes it too large.
+func (c *Conn) MaxDatagramPayloadSize() int64 {
+	c.datagramSendStateMutex.RLock()
+	maxDataLen, supported, ready, fits := c.datagramPayloadLimitLocked()
+	if !supported || !ready || !fits {
+		c.datagramSendStateMutex.RUnlock()
+		return 0
+	}
+	queue := c.datagramQueue
+	if queue == nil {
+		c.datagramSendStateMutex.RUnlock()
+		return 0
+	}
+	queue.sendMx.Lock()
+	closed := queue.sendClosed
+	queue.sendMx.Unlock()
+	c.datagramSendStateMutex.RUnlock()
+	if closed {
+		return 0
+	}
+	return int64(maxDataLen)
+}
+
+var errDatagram1RTTNotReady = errors.New("QUIC DATAGRAM sending is unavailable before 1-RTT keys are ready")
+
+func (c *Conn) validateDatagramPayloadsLocked(payloads [][]byte) error {
+	maxDataLen, supported, ready, fits := c.datagramPayloadLimitLocked()
+	for _, payload := range payloads {
+		if err := validateDatagramPayloadLength(len(payload), maxDataLen, supported, ready, fits); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateDatagramPayloadLength(
+	payloadLen int,
+	maxDataLen protocol.ByteCount,
+	supported, ready, fits bool,
+) error {
+	if !supported {
 		return errors.New("datagram support disabled")
 	}
-
-	f := &wire.DatagramFrame{DataLenPresent: true}
-	// The payload size estimate is conservative.
-	// Under many circumstances we could send a few more bytes.
-	maxDataLen := min(
-		f.MaxDataLen(c.peerParams.MaxDatagramFrameSize, c.version),
-		protocol.ByteCount(c.currentMTUEstimate.Load()),
-	)
-	if protocol.ByteCount(len(p)) > maxDataLen {
+	if !ready {
+		return errDatagram1RTTNotReady
+	}
+	if !fits || protocol.ByteCount(payloadLen) > maxDataLen {
 		return &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxDataLen)}
 	}
-	f.Data = make([]byte, len(p))
-	copy(f.Data, p)
-	return c.datagramQueue.Add(f)
+	return nil
+}
+
+func (c *Conn) datagramPayloadLimitLocked() (protocol.ByteCount, bool, bool, bool) {
+	ready := c.perspective == protocol.PerspectiveServer || c.datagram1RTTReady
+	if c.peerParams == nil || c.peerParams.MaxDatagramFrameSize <= 0 {
+		return 0, false, ready, false
+	}
+	if !ready {
+		return 0, true, false, false
+	}
+	maxDataLen, fits := maxDatagramPayloadSize(
+		capPacketSizeToPeer(
+			protocol.ByteCount(c.currentMTUEstimate.Load()),
+			c.peerParams,
+		),
+		c.peerParams.MaxDatagramFrameSize,
+		c.version,
+	)
+	return maxDataLen, true, true, fits
+}
+
+func (c *Conn) initialPacketSizeForPeer() protocol.ByteCount {
+	c.datagramSendStateMutex.RLock()
+	defer c.datagramSendStateMutex.RUnlock()
+	return capPacketSizeToPeer(protocol.ByteCount(c.config.InitialPacketSize), c.peerParams)
+}
+
+func capPacketSizeToPeer(size protocol.ByteCount, params *wire.TransportParameters) protocol.ByteCount {
+	if params != nil && params.MaxUDPPayloadSize > 0 && params.MaxUDPPayloadSize < size {
+		return params.MaxUDPPayloadSize
+	}
+	return size
 }
 
 // SendDatagrams queues a bounded batch of messages using QUIC DATAGRAM frames.
@@ -3232,27 +3357,51 @@ func (c *Conn) SendDatagrams(payloads [][]byte) error {
 	if len(payloads) > maxDatagramSendQueueLen {
 		return errors.New("QUIC DATAGRAM batch exceeds send queue capacity")
 	}
-	if !c.supportsDatagrams() {
-		return errors.New("datagram support disabled")
-	}
+	return c.addDatagramPayloads(payloads)
+}
 
-	probe := &wire.DatagramFrame{DataLenPresent: true}
-	// The payload size estimate is conservative.
-	// Under many circumstances we could send a few more bytes.
-	maxDataLen := min(
-		probe.MaxDataLen(c.peerParams.MaxDatagramFrameSize, c.version),
-		protocol.ByteCount(c.currentMTUEstimate.Load()),
-	)
-	frames := make([]*wire.DatagramFrame, len(payloads))
-	for i, payload := range payloads {
-		if protocol.ByteCount(len(payload)) > maxDataLen {
-			return &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxDataLen)}
+// addDatagramPayloads validates capacity while holding the state read lock at
+// the exact queue commit. A batch that blocked on a full queue is revalidated,
+// so it can't enqueue using a PMTU or peer limit from before a migration or
+// parameter update. The common path acquires each lock exactly once.
+func (c *Conn) addDatagramPayloads(payloads [][]byte) error {
+	queue := c.datagramQueue
+	for {
+		c.datagramSendStateMutex.RLock()
+		if err := c.validateDatagramPayloadsLocked(payloads); err != nil {
+			c.datagramSendStateMutex.RUnlock()
+			return err
 		}
-		frame := &wire.DatagramFrame{DataLenPresent: true, Data: make([]byte, len(payload))}
-		copy(frame.Data, payload)
-		frames[i] = frame
+		queue.sendMx.Lock()
+		if queue.sendClosed {
+			err := queue.closeErr
+			queue.sendMx.Unlock()
+			c.datagramSendStateMutex.RUnlock()
+			return err
+		}
+		if queue.sendQueue.Len()+len(payloads) <= maxDatagramSendQueueLen {
+			for _, payload := range payloads {
+				frame := &wire.DatagramFrame{DataLenPresent: true, Data: make([]byte, len(payload))}
+				copy(frame.Data, payload)
+				queue.sendQueue.PushBack(frame)
+			}
+			queue.sendMx.Unlock()
+			c.datagramSendStateMutex.RUnlock()
+			queue.hasData()
+			return nil
+		}
+		select {
+		case <-queue.sent:
+		default:
+		}
+		queue.sendMx.Unlock()
+		c.datagramSendStateMutex.RUnlock()
+		select {
+		case <-queue.closed:
+			return queue.closeErr
+		case <-queue.sent:
+		}
 	}
-	return c.datagramQueue.AddBatch(frames)
 }
 
 // ReceiveDatagram gets a message received in a QUIC datagram, as specified in RFC 9221.
@@ -3304,7 +3453,7 @@ func (c *Conn) AddPath(t *Transport) (*Path, error) {
 	if c.perspective == protocol.PerspectiveServer {
 		return nil, errors.New("server cannot initiate connection migration")
 	}
-	if c.peerParams.DisableActiveMigration {
+	if c.peerTransportParameters().DisableActiveMigration {
 		return nil, errors.New("server disabled connection migration")
 	}
 	if err := t.init(false); err != nil {
@@ -3373,9 +3522,24 @@ func (c *Conn) NextConnection(ctx context.Context) (*Conn, error) {
 	return c, nil
 }
 
-// estimateMaxPayloadSize estimates the maximum payload size for short header packets.
-// It is not very sophisticated: it just subtracts the size of header (assuming the maximum
-// connection ID length), and the size of the encryption tag.
-func estimateMaxPayloadSize(mtu protocol.ByteCount) protocol.ByteCount {
-	return mtu - 1 /* type byte */ - 20 /* maximum connection ID length */ - 16 /* tag size */
+func maxDatagramPayloadSize(
+	mtu, peerMaxFrameSize protocol.ByteCount,
+	version protocol.Version,
+) (protocol.ByteCount, bool) {
+	// QUIC's supported TLS 1.3 AEAD suites use a 16-byte authentication tag.
+	// A four-byte packet number also guarantees enough ciphertext for the
+	// header-protection sample without any additional padding allowance.
+	const aeadTagSize = 16
+	packetOverhead := protocol.ByteCount(
+		1 + protocol.MaxConnIDLen + int(protocol.PacketNumberLen4) + aeadTagSize,
+	)
+	if mtu <= packetOverhead || peerMaxFrameSize <= 0 {
+		return 0, false
+	}
+	maxFrameSize := min(peerMaxFrameSize, mtu-packetOverhead)
+	frame := &wire.DatagramFrame{DataLenPresent: true}
+	if frame.Length(version) > maxFrameSize {
+		return 0, false
+	}
+	return frame.MaxDataLen(maxFrameSize, version), true
 }

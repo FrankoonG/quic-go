@@ -84,6 +84,65 @@ func testDatagramNegotiation(t *testing.T, serverEnableDatagram, clientEnableDat
 	}
 }
 
+func TestDatagramSendIsReadyWhenDialReturns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const rtt = 100 * time.Millisecond
+		clientPacketConn, serverPacketConn, closeLink := newSimnetLink(t, rtt)
+		defer closeLink(t)
+
+		server, err := quic.Listen(
+			serverPacketConn,
+			getTLSConfig(),
+			getQuicConfig(&quic.Config{EnableDatagrams: true}),
+		)
+		require.NoError(t, err)
+		defer server.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*rtt)
+		defer cancel()
+		received := make(chan []byte, 1)
+		errs := make(chan error, 1)
+		go func() {
+			conn, err := server.Accept(ctx)
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer conn.CloseWithError(0, "")
+			msg, err := conn.ReceiveDatagram(ctx)
+			if err != nil {
+				errs <- err
+				return
+			}
+			received <- msg
+		}()
+
+		conn, err := quic.Dial(
+			ctx,
+			clientPacketConn,
+			serverPacketConn.LocalAddr(),
+			getTLSClientConfig(),
+			getQuicConfig(&quic.Config{EnableDatagrams: true}),
+		)
+		require.NoError(t, err)
+		defer conn.CloseWithError(0, "")
+
+		// Dial returns when HandshakeComplete closes. HANDSHAKE_DONE from the
+		// server is still at least one simulated network leg away.
+		require.Positive(t, conn.MaxDatagramPayloadSize())
+		msg := []byte("ready at handshake completion")
+		require.NoError(t, conn.SendDatagram(msg))
+		select {
+		case err := <-errs:
+			require.NoError(t, err)
+		case got := <-received:
+			require.Equal(t, msg, got)
+		case <-time.After(5 * rtt):
+			t.Fatal("timeout receiving DATAGRAM")
+		}
+	})
+}
+
 func TestDatagramSizeLimit(t *testing.T) {
 	const maxDatagramSize = 456
 	originalMaxDatagramSize := wire.MaxDatagramSize

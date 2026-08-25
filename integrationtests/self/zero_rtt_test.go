@@ -1094,7 +1094,7 @@ func Test0RTTPacketQueueing(t *testing.T) {
 	})
 }
 
-func Test0RTTDatagrams(t *testing.T) {
+func Test0RTTDatagramsFailClosedUntilHandshakeComplete(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const rtt = 5 * time.Millisecond
 		router := &zeroRTTCountingRouter{Router: &simnet.PerfectRouter{}}
@@ -1131,12 +1131,15 @@ func Test0RTTDatagrams(t *testing.T) {
 		defer conn.CloseWithError(0, "")
 		require.True(t, conn.ConnectionState().SupportsDatagrams.Remote)
 		require.True(t, conn.ConnectionState().SupportsDatagrams.Local)
-		require.NoError(t, conn.SendDatagram(msg))
+		require.Zero(t, conn.MaxDatagramPayloadSize())
+		require.ErrorContains(t, conn.SendDatagram(msg), "before 1-RTT keys are ready")
 		select {
 		case <-conn.HandshakeComplete():
 		case <-time.After(time.Second):
 			t.Fatal("handshake did not complete in time")
 		}
+		require.Positive(t, conn.MaxDatagramPayloadSize())
+		require.NoError(t, conn.SendDatagram(msg))
 
 		sconn, err := ln.Accept(ctx)
 		require.NoError(t, err)
@@ -1147,8 +1150,8 @@ func Test0RTTDatagrams(t *testing.T) {
 
 		num0RTT := router.Num0RTTPackets()
 		t.Logf("sent %d 0-RTT packets", num0RTT)
-		require.NotZero(t, num0RTT)
+		require.Zero(t, num0RTT)
 		sconn.CloseWithError(0, "")
-		require.Len(t, counter.getRcvd0RTTPacketNumbers(), 1)
+		require.Empty(t, counter.getRcvd0RTTPacketNumbers())
 	})
 }

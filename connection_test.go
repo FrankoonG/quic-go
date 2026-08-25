@@ -66,6 +66,9 @@ func connectionOptHandshakeConfirmed() testConnectionOpt {
 	return func(conn *Conn) {
 		conn.handshakeComplete = true
 		conn.handshakeConfirmed = true
+		conn.datagramSendStateMutex.Lock()
+		conn.datagram1RTTReady = true
+		conn.datagramSendStateMutex.Unlock()
 	}
 }
 
@@ -3238,13 +3241,24 @@ func testConnectionPathValidation(t *testing.T, isNATRebinding bool) {
 		tc := newServerTestConnection(
 			t,
 			mockCtrl,
-			nil,
+			&Config{InitialPacketSize: 1452, DisablePathMTUDiscovery: true},
 			false,
 			connectionOptUnpacker(unpacker),
 			connectionOptHandshakeConfirmed(),
 			connectionOptRTT(time.Second),
 		)
-		require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{MaxUDPPayloadSize: 1456}))
+		require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+			MaxUDPPayloadSize:    protocol.MinInitialPacketSize,
+			MaxDatagramFrameSize: wire.MaxDatagramSize,
+		}))
+		tc.conn.currentMTUEstimate.Store(protocol.MaxPacketBufferSize)
+		wantCapacity, fits := maxDatagramPayloadSize(
+			protocol.MinInitialPacketSize,
+			wire.MaxDatagramSize,
+			tc.conn.version,
+		)
+		require.True(t, fits)
+		require.Equal(t, int64(wantCapacity), tc.conn.MaxDatagramPayloadSize())
 
 		newRemoteAddr := &net.UDPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 1234}
 		require.NotEqual(t, tc.remoteAddr, newRemoteAddr)
@@ -3368,6 +3382,8 @@ func testConnectionPathValidation(t *testing.T, isNATRebinding bool) {
 		default:
 			t.Fatal("should have migrated")
 		}
+		require.Equal(t, uint32(protocol.MinInitialPacketSize), tc.conn.currentMTUEstimate.Load())
+		require.Equal(t, int64(wantCapacity), tc.conn.MaxDatagramPayloadSize())
 
 		// test teardown
 		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
